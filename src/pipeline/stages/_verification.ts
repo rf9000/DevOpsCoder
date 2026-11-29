@@ -328,31 +328,13 @@ export interface PrepareVerificationArgs {
 export async function prepareVerification(
   args: PrepareVerificationArgs,
 ): Promise<VerificationSetup> {
-  const { config, worktree, cache } = args;
+  const { config, worktree } = args;
   const discover = args.discoverTestCodeunits ?? defaultDiscoverTestCodeunits;
   const changedFilesOf = args.getChangedFiles ?? defaultGetChangedFiles;
   const discoverApps = args.discoverAlApps ?? defaultDiscoverAlApps;
   const logPrefix = args.logPrefix ?? 'build-and-test';
-  const callOpts = { worktreePath: worktree.path, signal: args.signal };
 
-  // Before any cached flag is read: a cache from a different environment is a
-  // cold cache, not a warm one.
-  resetCacheIfForeign(cache, args.environment.envId);
-
-  const live = await args.continiaCli.waitForRunning(args.environment.envId, callOpts);
-  const env: EnvironmentOutput = {
-    ...args.environment,
-    status: live.status,
-    url: live.url ?? args.environment.url,
-  };
-  args.onEnvironmentLive?.(env);
-
-  // A fresh environment can't be interacted with until the Continia Core
-  // Internal Activation App is installed. Idempotent — safe on re-entry.
-  if (!cache.activationInstalled) {
-    await args.continiaCli.installAppById(env.envId, ACTIVATION_APP_ID, callOpts);
-    cache.activationInstalled = true;
-  }
+  const env = await ensureEnvironmentReady(args);
 
   // Everything below the environment calls is filesystem-only, so it runs
   // BEFORE the expensive deps-install/compile work: the set of apps worth
@@ -451,6 +433,62 @@ export async function prepareVerification(
         'newly written tests. Unset it unless you are deliberately overriding the derivation.',
     );
   }
+
+  await installSetupDependencies(args, env, appGraph, appPaths);
+
+  return { env, appPaths, codeunits };
+}
+
+/** What the environment-side setup needs; a subset of `PrepareVerificationArgs`. */
+export type EnvironmentSetupArgs = Pick<
+  PrepareVerificationArgs,
+  'config' | 'continiaCli' | 'logger' | 'worktree' | 'environment' | 'signal' | 'cache' | 'logPrefix' | 'onEnvironmentLive'
+>;
+
+/**
+ * Wait for the environment and install the activation app. Shared by
+ * `prepareVerification` and the `base-check` stage, which deploys before any
+ * change exists and so has no tests to select.
+ */
+export async function ensureEnvironmentReady(args: EnvironmentSetupArgs): Promise<EnvironmentOutput> {
+  const { cache } = args;
+  const callOpts = { worktreePath: args.worktree.path, signal: args.signal };
+
+  // Before any cached flag is read: a cache from a different environment is a
+  // cold cache, not a warm one.
+  resetCacheIfForeign(cache, args.environment.envId);
+
+  const live = await args.continiaCli.waitForRunning(args.environment.envId, callOpts);
+  const env: EnvironmentOutput = {
+    ...args.environment,
+    status: live.status,
+    url: live.url ?? args.environment.url,
+  };
+  args.onEnvironmentLive?.(env);
+
+  // A fresh environment can't be interacted with until the Continia Core
+  // Internal Activation App is installed. Idempotent — safe on re-entry.
+  if (!cache.activationInstalled) {
+    await args.continiaCli.installAppById(env.envId, ACTIVATION_APP_ID, callOpts);
+    cache.activationInstalled = true;
+  }
+  return env;
+}
+
+/**
+ * Install the localization dependencies, then the dependencies of every app in
+ * `appPaths`. What it installs is recorded in `args.cache`, so a later call
+ * for the same environment installs only what is new.
+ */
+export async function installSetupDependencies(
+  args: EnvironmentSetupArgs,
+  env: EnvironmentOutput,
+  appGraph: AlApp[],
+  appPaths: string[],
+): Promise<void> {
+  const { config, cache } = args;
+  const logPrefix = args.logPrefix ?? 'build-and-test';
+  const callOpts = { worktreePath: args.worktree.path, signal: args.signal };
 
   // `tail` is what the operator should DO about it, and that differs by
   // call site: a deploy-set app is compiled here, the localization app
@@ -558,8 +596,6 @@ export async function prepareVerification(
     await installAppDeps(appPath, DEPLOY_SET_DEPS_TAIL);
     depsInstalled.push(appPath);
   }
-
-  return { env, appPaths, codeunits };
 }
 
 export interface RunVerificationRoundArgs {

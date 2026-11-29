@@ -128,6 +128,11 @@ export interface AppConfig {
   costLogPath: string;
   /** Skip env-provision + build-and-test (harness smoke tests). */
   skipBuildTest: boolean;
+  /**
+   * App dirs the base-check stage compiles from the untouched base commit
+   * before the coder runs. Undefined or empty disables the stage (`BASE_CHECK=false`).
+   */
+  baseCheckAppPaths?: string[];
   /** Which discovered test codeunits a verification round runs. */
   testSelection: TestSelectionMode;
   /** Hard ceiling on test codeunits per round; 0 = unlimited. */
@@ -444,6 +449,43 @@ export class VerificationFailedError extends Error {
     summaryLine: string,
   ) {
     super(`verification failed after ${attempts} fix attempt(s): ${summaryLine}`);
+  }
+}
+
+/**
+ * Written to `state.outputs.baseCheck` by the base-check stage.
+ * - `ok`: every app compiled and published from the untouched base commit.
+ * - `compile-failed`: main does not compile; the WI is stopped before any coder spend.
+ * - `unchecked`: the check could not judge (environment or CLI fault, worktree
+ *   already holds commits). The pipeline continues.
+ */
+export interface BaseCheckOutput {
+  status: 'ok' | 'compile-failed' | 'unchecked';
+  baseSha: string;
+  /** App dirs deployed, dependency-first. */
+  apps: string[];
+  checkedAt: string;
+  /** `ok` taken from another work item's check of the same commit. */
+  cached?: boolean;
+  /** Why the check is `unchecked`. */
+  reason?: string;
+  /** The apps that did not compile, with the compiler output. */
+  failures?: Array<{ app: string; code?: string; error?: string }>;
+}
+
+/**
+ * Thrown by the base-check stage when main itself does not compile. The message
+ * contains the literal `base check failed` so the processor can route it.
+ * It carries app names only, never compiler output: the processor also routes
+ * on `/timeout/i` and `/cost cap/i`, and alc output can contain either.
+ */
+export class BaseCheckFailedError extends Error {
+  override readonly name = 'BaseCheckFailedError';
+  constructor(
+    public readonly baseSha: string,
+    public readonly apps: string[],
+  ) {
+    super(`base check failed: main (${baseSha.slice(0, 9)}) does not compile — ${apps.join(', ')}`);
   }
 }
 

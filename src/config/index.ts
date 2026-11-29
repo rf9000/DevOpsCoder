@@ -171,6 +171,16 @@ const envSchema = z.object({
   FINAL_REVIEW: boolFlag(true),
   FINAL_REVIEW_MIN_LINES: z.coerce.number().int().nonnegative().default(300),
   STAGE_TIMEOUT_MS_FINAL_REVIEW: z.coerce.number().int().positive().optional(),
+  // Compile these apps from the untouched base commit before the coder runs.
+  // WI 85004 spent $1.66 because a test file on main failed the analyzers: the
+  // fixer rewrote it, that pulled its tests into the gate, and they went red.
+  // Dependencies (permission-sets, approval) are added by the deploy order.
+  BASE_CHECK: boolFlag(true),
+  BASE_CHECK_APP_PATHS: z
+    .string()
+    .default('import,export,import-test,export-test,psp,base-application,base-application-test'),
+  // Environment boot + deps installs + one deploy per app, with no LLM call.
+  STAGE_TIMEOUT_MS_BASE_CHECK: z.coerce.number().int().positive().default(1_800_000),
   // Delete a WI's environment once its PR is completed or abandoned. The
   // account has a 50-environment quota and DemoPortal's expiry is ~14 days.
   DELETE_ENV_ON_PR_CLOSE: boolFlag(true),
@@ -341,6 +351,7 @@ export function loadConfig(
       // Recorded so an operator can read the per-round budget back.
       'fix-findings': fixFindingsBudget,
       'env-provision': p.STAGE_TIMEOUT_MS_ENV_PROVISION,
+      'base-check': p.STAGE_TIMEOUT_MS_BASE_CHECK,
       // The build-and-test stage runs up to (fixAttempts+1) deterministic
       // deploy+test passes (VERIFY_PASS budget each) interleaved with up to
       // fixAttempts coder fix calls (CODER budget each).
@@ -403,6 +414,9 @@ export function loadConfig(
     ...(model(p.BOT_GIT_NAME) !== undefined ? { botGitName: model(p.BOT_GIT_NAME) } : {}),
     ...(model(p.BOT_GIT_EMAIL) !== undefined ? { botGitEmail: model(p.BOT_GIT_EMAIL) } : {}),
     skipBuildTest: p.SKIP_BUILD_TEST,
+    ...(p.BASE_CHECK && splitPaths(p.BASE_CHECK_APP_PATHS).length > 0
+      ? { baseCheckAppPaths: splitPaths(p.BASE_CHECK_APP_PATHS) }
+      : {}),
     testSelection: p.TEST_SELECTION,
     maxTestCodeunits: p.CONTINIA_MAX_TEST_CODEUNITS,
     dryRun: false,

@@ -211,7 +211,7 @@ src/
   pipeline/
     stage.ts       — Stage interface, PipelinePauseError, PipelineRejectError
     orchestrator.ts — runPipeline with pause + reject + terminal-error branches
-    stages/        — concrete stages: analyzer, worktree-setup, env-provision, coder, reviewer, test-author, build-and-test, draft-pr-creator, worktree-teardown
+    stages/        — concrete stages: analyzer, worktree-setup, env-provision, base-check, coder, reviewer, test-author, build-and-test, draft-pr-creator, worktree-teardown
     agent-stage.ts, revision-loop.ts — factories
   prompts/         — Claude system-prompt templates (analyzer.md, coder.md, test-author.md, test-fixer.md, pr-message.md, reviewer-shared.md, reviewers/*.md, draft-pr-description.md)
   sdk/             — Azure DevOps REST client
@@ -414,6 +414,9 @@ See `.env.example` in this repo for the full annotated list. Key callouts:
 | `FINAL_REVIEW` | no | true | Run one fresh six-axis review of the whole final diff before the draft PR, with one verified fix round for blocking/critical findings |
 | `FINAL_REVIEW_MIN_LINES` | no | 300 | Smallest diff (insertions + deletions) that gets the final review. 0 reviews every WI |
 | `STAGE_TIMEOUT_MS_FINAL_REVIEW` | no | reviewer + fix + 2 × build-and-test | Wall-clock budget for the `final-review` stage |
+| `BASE_CHECK` | no | true | Before the coder runs, compile `BASE_CHECK_APP_PATHS` from the untouched base commit on the work item's environment, with no LLM call. If main does not compile, the work item stops with a comment showing the compiler output, and a retry starts from the new main. An environment fault skips the check and the run continues. Off under `SKIP_BUILD_TEST` |
+| `BASE_CHECK_APP_PATHS` | no | `import,export,import-test,export-test,psp,base-application,base-application-test` | Apps the base check compiles. Their in-repo dependencies are added automatically. Blank disables the check |
+| `STAGE_TIMEOUT_MS_BASE_CHECK` | no | 1800000 (30 min) | Wall-clock budget for the `base-check` stage: environment boot, dependency installs and one deploy per app |
 | `DELETE_ENV_ON_PR_CLOSE` | no | true | Delete a WI's BC environment once its draft PR is completed or abandoned (checked after every poll cycle) |
 | `CONTINIA_UNPUBLISH_DEPENDENTS` | no | true | Pass `--unpublish-dependents` to every deploy, so a changed signature never makes BC recompile a stale installed test app mid-publish |
 | `CONTINIA_RULESET` | no | — | Path, relative to the worktree, passed to every `continia deploy` as `--ruleset`, e.g. `Banking Rulesets/.cli-ruleset.json` |

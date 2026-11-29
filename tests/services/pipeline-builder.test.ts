@@ -494,6 +494,15 @@ describe('buildPipeline (Task 8 — wire fix-findings + verify into revision-loo
     pushBranch: mock(async () => {}),
   };
 
+  it('adds base-check after env-provision when apps are configured, and never under SKIP_BUILD_TEST', () => {
+    const withCheck = { ...deps.config, baseCheckAppPaths: ['export'] };
+    const names = buildPipeline({ ...deps, config: withCheck }).map((s) => s.name);
+    expect(names.slice(0, 5)).toEqual(['analyzer', 'worktree-setup', 'env-provision', 'base-check', 'revision-loop']);
+
+    expect(buildPipeline({ ...deps, config: { ...withCheck, skipBuildTest: true } }).map((s) => s.name)).not.toContain('base-check');
+    expect(buildPipeline({ ...deps, config: { ...deps.config, baseCheckAppPaths: [] } }).map((s) => s.name)).not.toContain('base-check');
+  });
+
   it('omits env-provision and build-and-test (top-level) when SKIP_BUILD_TEST is set', () => {
     const stages = buildPipeline({ ...deps, config: { ...deps.config, skipBuildTest: true } });
     expect(stages.map((s) => s.name)).toEqual([

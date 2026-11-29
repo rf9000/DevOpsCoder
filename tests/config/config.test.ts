@@ -24,6 +24,16 @@ const validEnv: Record<string, string> = {
 };
 
 describe('loadConfig', () => {
+  it('base check: defaults to the seven core apps, BASE_CHECK=false or a blank list disables it', () => {
+    expect(loadConfig(validEnv).baseCheckAppPaths).toEqual([
+      'import', 'export', 'import-test', 'export-test', 'psp', 'base-application', 'base-application-test',
+    ]);
+    expect(loadConfig(validEnv).stageTimeoutMs['base-check']).toBe(1_800_000);
+    expect(loadConfig({ ...validEnv, BASE_CHECK_APP_PATHS: 'export, psp' }).baseCheckAppPaths).toEqual(['export', 'psp']);
+    expect(loadConfig({ ...validEnv, BASE_CHECK: 'false' }).baseCheckAppPaths).toBeUndefined();
+    expect(loadConfig({ ...validEnv, BASE_CHECK_APP_PATHS: ' ' }).baseCheckAppPaths).toBeUndefined();
+  });
+
   it('CONTROL_PORT: blank means unset, a number is the port', () => {
     expect(loadConfig({ ...validEnv, CONTROL_PORT: '' }).controlPort).toBeUndefined();
     expect(loadConfig({ ...validEnv, CONTROL_PORT: '  ' }).controlPort).toBeUndefined();

@@ -10,7 +10,7 @@ import { PipelinePauseError, PipelineRejectError } from '../../src/pipeline/stag
 import { createInitialState } from '../../src/pipeline/orchestrator.ts';
 import type { AdoClient } from '../../src/sdk/azure-devops-client.ts';
 import type { AppConfig, WorkItem, ReviewerOutput, VerificationOutput } from '../../src/types/index.ts';
-import { CostExceededError, StageTimeoutError, VerificationFailedError } from '../../src/types/index.ts';
+import { BaseCheckFailedError, CostExceededError, StageTimeoutError, VerificationFailedError } from '../../src/types/index.ts';
 import type { Stage } from '../../src/pipeline/stage.ts';
 import type { CostRecord } from '../../src/services/cost-ledger.ts';
 import type { ToolUsageRecord } from '../../src/services/tool-usage-collector.ts';
@@ -1956,6 +1956,55 @@ describe('createProcessor', () => {
     expect(postedHtml).toContain('Failing tests');
     expect(postedHtml).toContain('RedTest');
     expect(postedHtml).not.toContain('Why verification failed');
+  });
+
+  // ── base-check: main does not compile ────────────────────────────────────
+
+  it('base-check failure posts a comment naming main, and the saved state retries from worktree-setup', async () => {
+    let postedHtml = '';
+    const ado = makeAdo({
+      addWorkItemComment: mock(async (_id: number, html: string) => { postedHtml = html; }),
+    });
+    const baseCheck: Stage = {
+      name: 'base-check',
+      canRun: () => true,
+      execute: async (s) => {
+        s.outputs.baseCheck = {
+          status: 'compile-failed',
+          baseSha: 'cbc135338c18',
+          apps: ['export', 'export-test'],
+          checkedAt: '2026-07-07T10:00:00Z',
+          // Words the other comment branches route on must not hijack this one.
+          failures: [{ app: 'Export Test', code: 'compile-failed', error: 'AA0181 Find() timeout cost cap' }],
+        };
+        delete s.outputs.worktree;
+        s.currentStage = 'worktree-setup';
+        throw new BaseCheckFailedError('cbc135338c18', ['Export Test']);
+      },
+    };
+    const never: Stage = { name: 'worktree-setup', canRun: () => true, execute: async (s) => s };
+    const proc = createProcessor({
+      config: baseConfig,
+      logger: createLogger(),
+      ado,
+      store,
+      buildPipeline: () => [baseCheck, never],
+      abortFlag: { aborted: false },
+    });
+
+    const outcome = await proc.processWorkItem(101);
+    expect(outcome.kind).toBe('failed');
+    expect(ado.addWorkItemComment).toHaveBeenCalledTimes(1);
+    expect(postedHtml).toContain('main does not compile');
+    expect(postedHtml).toContain('Export Test');
+    expect(postedHtml).toContain('AA0181');
+    expect(postedHtml).toContain('cbc135338c18');
+    expect(postedHtml).not.toContain('stage timed out');
+    expect(postedHtml).not.toContain('retained for inspection');
+
+    const saved = store.load(101)!;
+    expect(saved.terminalError?.stage).toBe('base-check');
+    expect(saved.currentStage).toBe('worktree-setup');
   });
 
   // ── Plan 7 task-01: costUsd on ProcessOutcome ────────────────────────────

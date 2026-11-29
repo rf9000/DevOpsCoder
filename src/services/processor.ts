@@ -1,6 +1,7 @@
 import { marked } from 'marked';
 import type {
   AppConfig,
+  BaseCheckOutput,
   EnvironmentOutput,
   PipelineCostInfo,
   PipelineRejection,
@@ -397,6 +398,63 @@ export function renderReviewerFindingsMarkdown(
   return lines.join('\n');
 }
 
+/** Compiler output per app in the base-check comment; alc prints every diagnostic of the app. */
+const BASE_CHECK_ERROR_MAX_CHARS = 3000;
+
+/**
+ * Comment for a work item stopped by the base check. It says the fault is in
+ * main and not in the work item, and shows the compiler output, so whoever
+ * reads it can fix main without opening container logs.
+ */
+export function renderBaseCheckFailureMarkdown(
+  state: PipelineState,
+  config: AppConfig,
+  terminalError: PipelineTerminalError,
+): string {
+  const baseCheck = state.outputs.baseCheck as BaseCheckOutput | undefined;
+  const lines: string[] = [];
+
+  lines.push(`## Pipeline blocked: main does not compile`);
+  lines.push('');
+  lines.push(
+    'Before writing any code, the pipeline compiled main as it was when this work item was picked up. ' +
+      'It does not compile, so the work item was stopped. Nothing was changed and no code was written. ' +
+      'The fault is in main, not in this work item.',
+  );
+  lines.push('');
+  if (baseCheck?.baseSha) lines.push(`- Commit: \`${baseCheck.baseSha}\``);
+  lines.push(`- Stopped at: ${terminalError.at}`);
+  lines.push('');
+
+  const failures = baseCheck?.failures ?? [];
+  if (failures.length === 0) {
+    lines.push('```');
+    lines.push(terminalError.message);
+    lines.push('```');
+  }
+  for (const failure of failures) {
+    lines.push(`### ${failure.app}${failure.code ? ` (\`${failure.code}\`)` : ''}`);
+    lines.push('');
+    const error = failure.error ?? '(no compiler output)';
+    lines.push('```');
+    lines.push(
+      error.length > BASE_CHECK_ERROR_MAX_CHARS
+        ? `${error.slice(0, BASE_CHECK_ERROR_MAX_CHARS)}\n... (truncated)`
+        : error,
+    );
+    lines.push('```');
+    lines.push('');
+  }
+
+  lines.push('---');
+  lines.push('');
+  lines.push(
+    `Once main compiles again, re-add the \`${config.triggerTag}\` tag. The retry starts from the new main.`,
+  );
+
+  return lines.join('\n');
+}
+
 /**
  * Fallback comment for a terminal failure that none of the specific renderers
  * claim (ADO API errors, git failures, agent crashes). Without this a human
@@ -747,7 +805,15 @@ export function createProcessor(deps: ProcessorDeps): Processor {
           // Verification failure must be checked FIRST: by the time build-and-test
           // fails, the reviewer has usually approved (possibly with non-blocking
           // findings), and the reviewer-findings branch would hijack the comment.
-          if (persisted && /verification failed/i.test(terminalError.message)) {
+          // Base check first: its failure is about main, not this work item,
+          // and the other branches match on words compiler output can contain.
+          if (persisted && /base check failed/i.test(terminalError.message)) {
+            const markdown = renderBaseCheckFailureMarkdown(persisted, config, terminalError);
+            const html = await marked(markdown);
+            await safeAdoOp(logger, workItemId, 'addWorkItemComment', () =>
+              ado.addWorkItemComment(workItemId, html),
+            );
+          } else if (persisted && /verification failed/i.test(terminalError.message)) {
             const markdown = renderVerificationFailureMarkdown(persisted, config, workItemId);
             const html = await marked(markdown);
             await safeAdoOp(logger, workItemId, 'addWorkItemComment', () =>

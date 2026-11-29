@@ -44,8 +44,12 @@ import type { EnvironmentOutput } from '../types/index.ts';
 const execFileAsync = promisify(execFile);
 const PR_MESSAGE_PROMPT_PATH = `${import.meta.dir}/../prompts/pr-message.md`;
 
-/** Stages a replay never runs: both push or delete things the harness owns. */
-const STRIPPED_STAGES = new Set(['draft-pr-creator', 'worktree-teardown']);
+/**
+ * Stages a replay never runs. The first two push or delete things the harness
+ * owns. `base-check` is the production twin of the harness's own base check,
+ * which already ran once per WI and knows about ForceSync and `base-too-old`.
+ */
+const STRIPPED_STAGES = new Set(['draft-pr-creator', 'worktree-teardown', 'base-check']);
 
 // ---------------------------------------------------------------------------
 // Input files

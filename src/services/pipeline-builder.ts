@@ -23,6 +23,7 @@ import type { DiscoveredTestCodeunit } from '../utils/al-test-discovery.ts';
 import { createAnalyzerStage, type AnalyzerStageDeps } from '../pipeline/stages/analyzer.ts';
 import { createWorktreeSetupStage } from '../pipeline/stages/worktree-setup.ts';
 import { createEnvProvisionStage } from '../pipeline/stages/env-provision.ts';
+import { createBaseCheckStage } from '../pipeline/stages/base-check.ts';
 import { createBuildAndTestStage } from '../pipeline/stages/build-and-test.ts';
 import { createCoderStage } from '../pipeline/stages/coder.ts';
 import { createFixFindingsStage } from '../pipeline/stages/fix-findings.ts';
@@ -161,7 +162,7 @@ export function createDefaultReviewerStage(deps: {
 
 /**
  * Builds the full Plan 5 stage chain:
- *   [analyzer, worktree-setup, env-provision, revisionLoop(coder | fix-findings, verify, reviewer, onExhausted), test-author, build-and-test, final-review, draft-pr-creator, worktree-teardown]
+ *   [analyzer, worktree-setup, env-provision, base-check, revisionLoop(coder | fix-findings, verify, reviewer, onExhausted), test-author, build-and-test, final-review, draft-pr-creator, worktree-teardown]
  *
  * On exhaustion of the revision loop (reviewer rejected `maxRevisions` times),
  * onExhausted throws, the orchestrator records a terminalError, and the
@@ -316,6 +317,18 @@ export function buildPipeline(deps: PipelineBuilderDeps): Stage[] {
             continiaCli,
             logger: deps.logger,
           }),
+          // Before any coder spend: does main itself compile?
+          ...((deps.config.baseCheckAppPaths ?? []).length > 0
+            ? [
+                createBaseCheckStage({
+                  config: deps.config,
+                  continiaCli,
+                  worktreeManager,
+                  logger: deps.logger,
+                  ...(deps.getCurrentHeadSha ? { getCurrentHeadSha: deps.getCurrentHeadSha } : {}),
+                }),
+              ]
+            : []),
         ]),
     revisionLoop({
       name: 'revision-loop',
