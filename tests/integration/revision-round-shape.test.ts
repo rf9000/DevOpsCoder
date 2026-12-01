@@ -92,6 +92,8 @@ function makeAdo(): AdoClient {
     getWorkItemComments: async () => [],
     getWorkItemUpdates: async () => [],
     createPullRequestThread: async () => {},
+    listPullRequestThreads: async () => [],
+    replyToPullRequestThread: async () => {},
     getPullRequestStatus: async () => 'active' as const,
     getPullRequest: async () => ({ id: 0 }) as never,
     listActivePullRequests: async () => [],

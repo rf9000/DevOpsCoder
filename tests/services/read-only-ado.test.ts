@@ -18,6 +18,8 @@ describe('createReadOnlyAdoClient', () => {
     createPullRequestThread: mock(async () => {}),
     getPullRequestStatus: async () => 'active' as const,
     getPullRequest: mock(async () => ({ id: 7 })),
+    listPullRequestThreads: mock(async () => []),
+    replyToPullRequestThread: mock(async () => {}),
   };
   const ado = createReadOnlyAdoClient(inner as unknown as AdoClient);
 
@@ -32,6 +34,20 @@ describe('createReadOnlyAdoClient', () => {
   it('getPullRequest passes through', async () => {
     expect(await ado.getPullRequest('r', 7)).toEqual({ id: 7 } as never);
     expect(inner.getPullRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('listPullRequestThreads passes through', async () => {
+    expect(await ado.listPullRequestThreads('r', 7)).toEqual([]);
+    expect(inner.listPullRequestThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it('replyToPullRequestThread is blocked', async () => {
+    const err = await ado
+      .replyToPullRequestThread({} as Parameters<AdoClient['replyToPullRequestThread']>[0])
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ExperimentWriteBlockedError);
+    expect((err as ExperimentWriteBlockedError).method).toBe('replyToPullRequestThread');
+    expect(inner.replyToPullRequestThread).not.toHaveBeenCalled();
   });
 
   it('throws on every write and never reaches the inner client', async () => {

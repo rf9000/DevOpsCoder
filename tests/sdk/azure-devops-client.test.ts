@@ -163,6 +163,85 @@ describe('createAdoClient', () => {
     });
   });
 
+  describe('PR threads', () => {
+    it('listPullRequestThreads maps status, context and comments', async () => {
+      const fetchImpl = setupFetch([
+        jsonResponse(200, {
+          value: [
+            {
+              id: 7,
+              status: 'active',
+              isDeleted: false,
+              threadContext: { filePath: '/a/B.al', rightFileStart: { line: 42 } },
+              comments: [
+                {
+                  id: 1,
+                  author: { displayName: 'kj' },
+                  content: 'Use TryFunction',
+                  publishedDate: '2026-11-30T10:00:00Z',
+                  commentType: 'text',
+                },
+              ],
+            },
+            { id: 8, comments: [{ id: 1, commentType: 'system', content: 'voted' }] },
+          ],
+        }),
+      ]);
+      const client = createAdoClient(makeConfig(), fetchImpl);
+      const threads = await client.listPullRequestThreads('My Repo', 61400);
+      expect(calls[0]!.url.endsWith('/pullRequests/61400/threads?api-version=7.1')).toBe(true);
+      expect(threads[0]).toEqual({
+        id: 7,
+        status: 'active',
+        isDeleted: false,
+        filePath: '/a/B.al',
+        line: 42,
+        comments: [
+          {
+            id: 1,
+            author: 'kj',
+            content: 'Use TryFunction',
+            publishedAt: '2026-11-30T10:00:00Z',
+            isText: true,
+            isDeleted: false,
+          },
+        ],
+      });
+      expect(threads[1]!.status).toBeNull();
+      expect(threads[1]!.filePath).toBeNull();
+      expect(threads[1]!.line).toBeNull();
+      expect(threads[1]!.comments[0]!.isText).toBe(false);
+    });
+
+    it('listPullRequestThreads falls back to leftFileStart', async () => {
+      const fetchImpl = setupFetch([
+        jsonResponse(200, {
+          value: [{ id: 1, threadContext: { filePath: '/x.al', leftFileStart: { line: 3 } }, comments: [] }],
+        }),
+      ]);
+      const client = createAdoClient(makeConfig(), fetchImpl);
+      const threads = await client.listPullRequestThreads('My Repo', 1);
+      expect(threads[0]!.line).toBe(3);
+    });
+
+    it("replyToPullRequestThread posts to the thread's comments", async () => {
+      const fetchImpl = setupFetch([jsonResponse(200, { id: 2 })]);
+      const client = createAdoClient(makeConfig(), fetchImpl);
+      await client.replyToPullRequestThread({
+        repositoryName: 'My Repo',
+        pullRequestId: 61400,
+        threadId: 7,
+        parentCommentId: 1,
+        content: 'done',
+      });
+      expect(calls[0]!.init?.method).toBe('POST');
+      expect(calls[0]!.url.endsWith('/pullRequests/61400/threads/7/comments?api-version=7.1')).toBe(true);
+      const body = JSON.parse(String(calls[0]!.init?.body)) as Record<string, unknown>;
+      expect(body).toEqual({ content: 'done', parentCommentId: 1, commentType: 1 });
+      expect('status' in body).toBe(false);
+    });
+  });
+
   describe('queryWorkItemsByTag', () => {
     it('POSTs WIQL with the trigger tag and returns work item IDs', async () => {
       const fetchImpl = setupFetch([

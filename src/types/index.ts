@@ -761,6 +761,39 @@ export interface ActivePullRequest extends PullRequestDetails {
   createdAt: string;
 }
 
+export interface PullRequestThreadComment {
+  id: number;
+  /** author.displayName, `''` when absent. */
+  author: string;
+  /** `''` when absent. */
+  content: string;
+  /** publishedDate, `''` when absent. */
+  publishedAt: string;
+  /** `commentType === 'text'` (ADO also sends 1). */
+  isText: boolean;
+  isDeleted: boolean;
+}
+
+export interface PullRequestThread {
+  id: number;
+  /** 'active' | 'pending' | 'fixed' | 'wontFix' | 'closed' | 'byDesign'; null when ADO omits it. */
+  status: string | null;
+  isDeleted: boolean;
+  /** threadContext.filePath */
+  filePath: string | null;
+  /** threadContext.rightFileStart.line, else leftFileStart.line */
+  line: number | null;
+  comments: PullRequestThreadComment[];
+}
+
+export interface ReplyToPullRequestThreadArgs {
+  repositoryName: string;
+  pullRequestId: number;
+  threadId: number;
+  parentCommentId: number;
+  content: string;
+}
+
 export interface DraftPrOutput {
   id: number;
   url: string;

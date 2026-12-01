@@ -31,6 +31,8 @@ export function createReadOnlyAdoClient(inner: AdoClient): AdoClient {
     getPullRequestStatus: (repo, id, opts) => inner.getPullRequestStatus(repo, id, opts),
     getPullRequest: (repo, id, opts) => inner.getPullRequest(repo, id, opts),
     listActivePullRequests: (repo, opts) => inner.listActivePullRequests(repo, opts),
+    listPullRequestThreads: (repo, id, opts) => inner.listPullRequestThreads(repo, id, opts),
+    replyToPullRequestThread: blocked('replyToPullRequestThread'),
     addTagToWorkItem: blocked('addTagToWorkItem'),
     removeTagFromWorkItem: blocked('removeTagFromWorkItem'),
     addWorkItemComment: blocked('addWorkItemComment'),

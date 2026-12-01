@@ -68,6 +68,8 @@ function makeAdo(taggedIds: number[]): AdoClient {
     getWorkItemComments: mock(async () => []),
     getWorkItemUpdates: mock(async () => []),
     createPullRequestThread: mock(async () => {}),
+    listPullRequestThreads: mock(async () => []),
+    replyToPullRequestThread: mock(async () => {}),
     getPullRequestStatus: async () => 'active' as const,
     getPullRequest: async () => ({ id: 0 }) as never,
     listActivePullRequests: async () => [],

@@ -6,6 +6,8 @@ import type {
   PullRequest,
   PullRequestDetails,
   PullRequestStatus,
+  PullRequestThread,
+  ReplyToPullRequestThreadArgs,
   WiqlQueryResponse,
   WorkItem,
   WorkItemComment,
@@ -33,6 +35,17 @@ export interface AdoClient {
   createPullRequest(args: CreatePullRequestArgs, opts?: { signal?: AbortSignal }): Promise<PullRequest>;
   createPullRequestThread(
     args: CreatePullRequestThreadArgs,
+    opts?: { signal?: AbortSignal },
+  ): Promise<void>;
+  /** Every comment thread of a pull request, system threads included. */
+  listPullRequestThreads(
+    repositoryName: string,
+    pullRequestId: number,
+    opts?: { signal?: AbortSignal },
+  ): Promise<PullRequestThread[]>;
+  /** Adds a reply under `parentCommentId`; leaves the thread status alone. */
+  replyToPullRequestThread(
+    args: ReplyToPullRequestThreadArgs,
     opts?: { signal?: AbortSignal },
   ): Promise<void>;
   /** `status` of one pull request: active, completed or abandoned. */
@@ -281,6 +294,70 @@ export function createAdoClient(
             // comments resolved" completion policy.
             comments: [{ parentCommentId: 0, content: args.content, commentType: 1 }],
             status: 4,
+          }),
+          signal: opts.signal,
+        },
+      );
+    },
+
+    async listPullRequestThreads(
+      repositoryName: string,
+      pullRequestId: number,
+      opts: { signal?: AbortSignal } = {},
+    ): Promise<PullRequestThread[]> {
+      const response = await adoFetchWithRetry<{
+        value?: {
+          id: number;
+          status?: string;
+          isDeleted?: boolean;
+          threadContext?: {
+            filePath?: string;
+            rightFileStart?: { line?: number };
+            leftFileStart?: { line?: number };
+          } | null;
+          comments?: {
+            id: number;
+            author?: { displayName?: string };
+            content?: string;
+            publishedDate?: string;
+            commentType?: string | number;
+            isDeleted?: boolean;
+          }[];
+        }[];
+      }>(
+        `/${encodeURIComponent(config.project)}/_apis/git/repositories/${encodeURIComponent(repositoryName)}/pullRequests/${pullRequestId}/threads?api-version=7.1`,
+        opts.signal !== undefined ? { signal: opts.signal } : undefined,
+      );
+      return (response.value ?? []).map((t) => ({
+        id: t.id,
+        status: t.status ?? null,
+        isDeleted: t.isDeleted ?? false,
+        filePath: t.threadContext?.filePath ?? null,
+        line: t.threadContext?.rightFileStart?.line ?? t.threadContext?.leftFileStart?.line ?? null,
+        comments: (t.comments ?? []).map((c) => ({
+          id: c.id,
+          author: c.author?.displayName ?? '',
+          content: c.content ?? '',
+          publishedAt: c.publishedDate ?? '',
+          isText: c.commentType === 'text' || c.commentType === 1,
+          isDeleted: c.isDeleted ?? false,
+        })),
+      }));
+    },
+
+    async replyToPullRequestThread(
+      args: ReplyToPullRequestThreadArgs,
+      opts: { signal?: AbortSignal } = {},
+    ): Promise<void> {
+      await adoFetchWithRetry(
+        `/${encodeURIComponent(config.project)}/_apis/git/repositories/${encodeURIComponent(args.repositoryName)}/pullRequests/${args.pullRequestId}/threads/${args.threadId}/comments?api-version=7.1`,
+        {
+          method: 'POST',
+          // commentType 1 = text. No status: the reviewer resolves the thread.
+          body: JSON.stringify({
+            content: args.content,
+            parentCommentId: args.parentCommentId,
+            commentType: 1,
           }),
           signal: opts.signal,
         },
