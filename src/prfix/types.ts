@@ -184,3 +184,32 @@ export class IdCollisionError extends Error {
     super(reason);
   }
 }
+
+/** The admin's pick of one PR comment thread to fix, with an optional steer. */
+export interface ThreadChoice {
+  threadId: number;
+  instruction?: string;
+}
+
+export interface ThreadComment {
+  author: string;
+  content: string;
+  at: string;
+}
+
+export interface ThreadSnapshot {
+  threadId: number;
+  file: string | null;
+  line: number | null;
+  /** Id of the thread's first comment; replies are parented on it. */
+  firstCommentId: number;
+  /** Non-deleted text comments, oldest first. */
+  comments: ThreadComment[];
+  /** The admin's, trimmed; null when blank. */
+  instruction: string | null;
+}
+
+export interface DroppedThread {
+  threadId: number;
+  reason: string;
+}
