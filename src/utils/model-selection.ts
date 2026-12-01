@@ -19,7 +19,8 @@ export type PipelineStep =
   | 'test-author'
   | 'test-fixer'
   | 'pr-message'
-  | 'rebase-resolver';
+  | 'rebase-resolver'
+  | 'fix-comments';
 
 /** Steps whose model, when configured, turns on a plan-then-write split. */
 export type PlanStep = 'coder-plan' | 'test-author-plan';

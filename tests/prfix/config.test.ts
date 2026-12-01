@@ -151,3 +151,22 @@ describe('NINJA_GIT_EMAIL / NINJA_GIT_NAME', () => {
     expect(() => loadPrFixConfig({ ...base, NINJA_GIT_NAME: 'Ninja' })).toThrow(/NINJA_GIT_EMAIL/);
   });
 });
+
+describe('Plan 18 fix-pr comment knobs', () => {
+  it('PRFIX_COMMENT_FIX_ATTEMPTS defaults to 1, accepts 0, blank means default', () => {
+    expect(loadPrFixConfig(env).commentFixAttempts).toBe(1);
+    expect(loadPrFixConfig({ ...env, PRFIX_COMMENT_FIX_ATTEMPTS: '0' }).commentFixAttempts).toBe(0);
+    expect(loadPrFixConfig({ ...env, PRFIX_COMMENT_FIX_ATTEMPTS: '' }).commentFixAttempts).toBe(1);
+    expect(() => loadPrFixConfig({ ...env, PRFIX_COMMENT_FIX_ATTEMPTS: '-1' })).toThrow(/Invalid configuration/);
+  });
+
+  it('stage timeouts for fix-comments and reply-threads, env wins', () => {
+    const c = loadPrFixConfig(env);
+    expect(c.app.stageTimeoutMs['fix-comments']).toBe(1_800_000);
+    expect(c.app.stageTimeoutMs['reply-threads']).toBe(120_000);
+    const o = loadPrFixConfig({ ...env, STAGE_TIMEOUT_MS_FIX_COMMENTS: '5000', STAGE_TIMEOUT_MS_REPLY_THREADS: '7000' });
+    expect(o.app.stageTimeoutMs['fix-comments']).toBe(5000);
+    expect(o.app.stageTimeoutMs['reply-threads']).toBe(7000);
+    expect(o.app.maxTestFixAttempts).toBe(0);
+  });
+});

@@ -60,6 +60,7 @@ const envSchema = z.object({
   // existing diff — but AL fixes sprawl, so the fallback is the coder's budget
   // rather than a smaller guess.
   FIX_FINDINGS_MAX_TURNS: z.coerce.number().int().positive().optional(),
+  FIX_COMMENTS_MAX_TURNS: z.coerce.number().int().positive().optional(),
   // The reviewer fans out to six axes and each explores the worktree with
   // Bash/Grep before reporting. 30 was a hardcoded literal with no knob, and a
   // safety-correctness axis blew through it on a real AL repo, failing the
@@ -122,6 +123,7 @@ const envSchema = z.object({
   CLAUDE_MODEL_TEST_FIXER: z.string().optional(),
   CLAUDE_MODEL_FIX_FINDINGS: z.string().optional(),
   CLAUDE_MODEL_REBASE_RESOLVER: z.string().optional(),
+  CLAUDE_MODEL_FIX_COMMENTS: z.string().optional(),
   // The PR-message step (nested in draft-pr-creator) reads one diff and writes
   // a title plus a handful of bullets — a cheap model is usually the right one.
   CLAUDE_MODEL_PR_MESSAGE: z.string().optional(),
@@ -139,6 +141,7 @@ const envSchema = z.object({
   CLAUDE_EFFORT_TEST_FIXER: effortVar,
   CLAUDE_EFFORT_FIX_FINDINGS: effortVar,
   CLAUDE_EFFORT_REBASE_RESOLVER: effortVar,
+  CLAUDE_EFFORT_FIX_COMMENTS: effortVar,
   CLAUDE_EFFORT_PR_MESSAGE: effortVar,
   // Replay a WI on fixed code: the worktree branches from this ref instead of
   // origin/main. Used by the experiment harness; unset in production.
@@ -266,6 +269,7 @@ export function loadConfig(
   setStep('coder', model(p.CLAUDE_MODEL_CODER));
   setStep('fix-findings', model(p.CLAUDE_MODEL_FIX_FINDINGS));
   setStep('rebase-resolver', model(p.CLAUDE_MODEL_REBASE_RESOLVER));
+  setStep('fix-comments', model(p.CLAUDE_MODEL_FIX_COMMENTS));
   setStep('reviewer', model(p.CLAUDE_MODEL_REVIEWER));
   setStep('test-author-plan', testPlanModel);
   setStep('test-author', model(p.CLAUDE_MODEL_TEST_AUTHOR));
@@ -291,6 +295,7 @@ export function loadConfig(
   setEffort('coder', p.CLAUDE_EFFORT_CODER);
   setEffort('fix-findings', p.CLAUDE_EFFORT_FIX_FINDINGS);
   setEffort('rebase-resolver', p.CLAUDE_EFFORT_REBASE_RESOLVER);
+  setEffort('fix-comments', p.CLAUDE_EFFORT_FIX_COMMENTS);
   setEffort('reviewer', p.CLAUDE_EFFORT_REVIEWER);
   setEffort('test-author-plan', p.CLAUDE_EFFORT_TEST_AUTHOR_PLAN ?? planningEffort);
   setEffort('test-author', p.CLAUDE_EFFORT_TEST_AUTHOR);
@@ -334,6 +339,7 @@ export function loadConfig(
     maxRejectCycles: p.MAX_REJECT_CYCLES,
     coderMaxTurns: p.CODER_MAX_TURNS,
     fixFindingsMaxTurns: p.FIX_FINDINGS_MAX_TURNS ?? p.CODER_MAX_TURNS,
+    fixCommentsMaxTurns: p.FIX_COMMENTS_MAX_TURNS ?? p.CODER_MAX_TURNS,
     reviewerMaxTurns: p.REVIEWER_MAX_TURNS,
     testAuthorMaxTurns: p.TEST_AUTHOR_MAX_TURNS,
     maxCostUsdPerWi: p.MAX_COST_USD_PER_WI,

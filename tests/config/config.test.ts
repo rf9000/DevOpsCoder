@@ -658,3 +658,24 @@ describe('rebase-resolver step', () => {
     expect(cfg.stepEffort?.['rebase-resolver']).toBe('high');
   });
 });
+
+describe('Plan 18 fix-comments config', () => {
+  it('routes CLAUDE_MODEL_FIX_COMMENTS to the fix-comments step, else the fallback', () => {
+    const set = loadConfig({ ...validEnv, CLAUDE_MODEL_FIX_COMMENTS: 'm1' });
+    expect(modelFor(set, 'fix-comments')).toBe('m1');
+    const unset = loadConfig({ ...validEnv });
+    expect(modelFor(unset, 'fix-comments')).toBe(unset.claudeModel);
+  });
+
+  it('routes CLAUDE_EFFORT_FIX_COMMENTS to the fix-comments step', () => {
+    const cfg = loadConfig({ ...validEnv, CLAUDE_EFFORT_FIX_COMMENTS: 'high' });
+    expect(effortFor(cfg, 'fix-comments')).toBe('high');
+  });
+
+  it('falls FIX_COMMENTS_MAX_TURNS back to CODER_MAX_TURNS', () => {
+    const cfg = loadConfig({ ...validEnv, FIX_COMMENTS_MAX_TURNS: '12' });
+    expect(cfg.fixCommentsMaxTurns).toBe(12);
+    const unset = loadConfig({ ...validEnv });
+    expect(unset.fixCommentsMaxTurns).toBe(unset.coderMaxTurns);
+  });
+});

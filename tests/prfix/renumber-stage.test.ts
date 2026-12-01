@@ -119,6 +119,7 @@ function prfixConfig(overrides: Partial<Omit<PrFixConfig, 'app'>> = {}): PrFixCo
     ninjaCommand: { command: 'npx', args: [] },
     ninjaCallTimeoutMs: 60_000,
     approvalTtlHours: 24,
+    commentFixAttempts: 1,
     ...overrides,
   };
 }

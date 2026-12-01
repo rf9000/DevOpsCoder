@@ -100,6 +100,7 @@ function setup(
     ninjaCommand: { command: 'npx', args: [] },
     ninjaCallTimeoutMs: 60_000,
     approvalTtlHours: 24,
+    commentFixAttempts: 1,
   };
   const removeWorktree = mock(async (_wt: unknown) => {});
   const git = { removeWorktree } as unknown as PrFixGit;
@@ -615,6 +616,7 @@ describe('fix-pr hold mode, approve and reject', () => {
       ninjaCommand: { command: 'npx', args: [] },
       ninjaCallTimeoutMs: 60_000,
       approvalTtlHours: 24,
+      commentFixAttempts: 1,
     };
     const removeWorktree = mock(async (_wt: unknown) => {});
     const headSha = mock(async (_p: string) => opts.worktreeHead ?? 'renum00');
@@ -835,6 +837,7 @@ describe('cleanupInterruptedPrFix', () => {
         ninjaCommand: { command: 'npx', args: [] },
         ninjaCallTimeoutMs: 60_000,
         approvalTtlHours: 24,
+        commentFixAttempts: 1,
       },
       logger: { info: () => {}, warn, error: () => {} },
       ado: {} as AdoClient,

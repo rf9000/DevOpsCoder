@@ -22,6 +22,8 @@ export interface PrFixConfig {
   ninjaGitIdentity?: NinjaGitIdentity;
   /** A dashboard run awaiting approval is rejected after this many hours (`PRFIX_APPROVAL_TTL_HOURS`). */
   approvalTtlHours: number;
+  /** Comment-fix attempts per run (`PRFIX_COMMENT_FIX_ATTEMPTS`); 0 turns comment fixing off. */
+  commentFixAttempts: number;
 }
 
 const DEFAULT_NINJA_MCP_COMMAND = 'npx -y @vjeko.com/al-object-id-ninja-mcp@1.0.2';
@@ -52,6 +54,10 @@ const knobSchema = z.object({
   PRFIX_APPROVAL_TTL_HOURS: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.coerce.number().positive().default(24),
+  ),
+  PRFIX_COMMENT_FIX_ATTEMPTS: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).default(1),
   ),
 });
 
@@ -115,6 +121,8 @@ export function loadPrFixConfig(env: Record<string, string | undefined>): PrFixC
       Math.max(RENUMBER_MIN_BUDGET_MS, 2 * k.NINJA_CALL_TIMEOUT_MS * NINJA_MAX_ASSIGN_ATTEMPTS),
     'push-rebased': explicitMs(env, 'STAGE_TIMEOUT_MS_PUSH_REBASED') ?? 300_000,
     'pr-comment': explicitMs(env, 'STAGE_TIMEOUT_MS_PR_COMMENT') ?? 120_000,
+    'fix-comments': explicitMs(env, 'STAGE_TIMEOUT_MS_FIX_COMMENTS') ?? 1_800_000,
+    'reply-threads': explicitMs(env, 'STAGE_TIMEOUT_MS_REPLY_THREADS') ?? 120_000,
   };
   return {
     app,
@@ -125,6 +133,7 @@ export function loadPrFixConfig(env: Record<string, string | undefined>): PrFixC
     ninjaCommand: splitNinjaCommand(k.NINJA_MCP_COMMAND, process.platform),
     ninjaCallTimeoutMs: k.NINJA_CALL_TIMEOUT_MS,
     approvalTtlHours: k.PRFIX_APPROVAL_TTL_HOURS,
+    commentFixAttempts: k.PRFIX_COMMENT_FIX_ATTEMPTS,
     ...(k.NINJA_GIT_EMAIL
       ? { ninjaGitIdentity: { email: k.NINJA_GIT_EMAIL, ...(k.NINJA_GIT_NAME ? { name: k.NINJA_GIT_NAME } : {}) } }
       : {}),

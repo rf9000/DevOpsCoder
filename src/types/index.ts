@@ -25,6 +25,8 @@ export interface AppConfig {
   coderMaxTurns: number;
   /** Turn budget for the fix-findings step. Falls back to `coderMaxTurns`. */
   fixFindingsMaxTurns?: number;
+  /** Turn budget for the fix-pr fix-comments step. Falls back to `coderMaxTurns`. */
+  fixCommentsMaxTurns?: number;
   /** Turn budget for EACH reviewer axis, not the fan-out as a whole. */
   reviewerMaxTurns: number;
   testAuthorMaxTurns: number;
