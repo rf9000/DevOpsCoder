@@ -1,0 +1,446 @@
+import { describe, it, expect, mock } from 'bun:test';
+import {
+  MAX_THREAD_PROMPT_CHARS,
+  buildFixCommentsPrompt,
+  createFixCommentsStage,
+  type BuildFixCommentsPromptArgs,
+} from '../../src/prfix/fix-comments.ts';
+import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
+import type { PrFixConfig } from '../../src/prfix/config.ts';
+import {
+  NoChangesError,
+  RoundAbandonedError,
+  type CommentFixOutput,
+  type FixRound,
+  type ThreadSnapshot,
+} from '../../src/prfix/types.ts';
+import type { AgentRunArgs, AgentRunner } from '../../src/pipeline/agent-stage.ts';
+import type { PipelineContext } from '../../src/pipeline/stage.ts';
+import { AgentOutputParseError } from '../../src/services/claude-agent-runner.ts';
+import {
+  CostExceededError,
+  type PipelineCostInfo,
+  type PipelineState,
+  type WorktreeContext,
+} from '../../src/types/index.ts';
+import { makeTestConfig } from '../helpers/app-config.ts';
+import { TEST_USAGE } from '../helpers/agent-usage.ts';
+
+const BASELINE = 'h0';
+
+function thread(id: number, over: Partial<ThreadSnapshot> = {}): ThreadSnapshot {
+  return {
+    threadId: id,
+    file: 'src/a.al',
+    line: 12,
+    firstCommentId: 1,
+    comments: [{ author: 'Alice', content: 'please rename x', at: '2026-12-01T00:00:00Z' }],
+    instruction: null,
+    ...over,
+  };
+}
+
+function promptArgs(over: Partial<BuildFixCommentsPromptArgs> = {}): BuildFixCommentsPromptArgs {
+  return {
+    prId: 42,
+    prTitle: 'My PR',
+    worktreePath: '/w/prfix-42',
+    threads: [thread(7, { instruction: 'only touch the header' })],
+    results: [],
+    diff: 'diff --git a/x b/x',
+    round: 1,
+    instruction: null,
+    failure: null,
+    skills: [],
+    ...over,
+  };
+}
+
+function commentFix(over: Partial<CommentFixOutput> = {}): CommentFixOutput {
+  return {
+    rebase: false,
+    startHead: BASELINE,
+    headBeforeFix: '',
+    headSha: '',
+    threads: [thread(7)],
+    dropped: [],
+    results: [],
+    rounds: [],
+    verdict: null,
+    ...over,
+  };
+}
+
+function makeState(cf: CommentFixOutput = commentFix(), extra: Record<string, unknown> = {}): PipelineState {
+  const worktree: WorktreeContext = { path: '/w/prfix-42', branch: 'prfix/pr-42', baseSha: 'base0' };
+  return {
+    workItemId: 0,
+    slug: 'pr-42',
+    startedAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    currentStage: null,
+    history: [],
+    outputs: {
+      worktree,
+      prFixInput: {
+        pullRequestId: 42,
+        repository: 'r',
+        pr: { id: 42, title: 'My PR', status: 'active' },
+      },
+      prFixTriggeredBy: 'rf',
+      commentFix: cf,
+      ...extra,
+    },
+  } as unknown as PipelineState;
+}
+
+function makeCtx(): PipelineContext {
+  return {
+    config: makeTestConfig(),
+    logger: { info: mock(() => {}), warn: mock(() => {}), error: mock(() => {}) },
+    abortFlag: { aborted: false },
+    signal: new AbortController().signal,
+    now: () => new Date('2026-12-01T10:00:00.000Z'),
+  };
+}
+
+function prfixConfig(maxCost?: number): PrFixConfig {
+  return {
+    app: makeTestConfig(maxCost === undefined ? {} : { MAX_COST_USD_PER_WI: String(maxCost) }),
+    maxConflictCommits: 3,
+    maxConflictFiles: 10,
+    resolverMaxTurns: 40,
+    renumberCollisions: true,
+    ninjaCommand: { command: 'npx', args: [] },
+    ninjaCallTimeoutMs: 60_000,
+    approvalTtlHours: 24,
+    commentFixAttempts: 1,
+  } as PrFixConfig;
+}
+
+interface FakeGitOpts {
+  commit?: string | null;
+  dirty?: string[];
+}
+
+function fakeGit(o: FakeGitOpts = {}) {
+  const order: string[] = [];
+  const calls = {
+    headSha: mock(async (_p: string) => BASELINE),
+    resetHard: mock(async (_p: string, _s: string) => {
+      order.push('reset');
+    }),
+    commitAll: mock(async (_p: string, _m: string) => {
+      order.push('commit');
+      return o.commit === undefined ? 'c1' : o.commit;
+    }),
+    dirtyPaths: mock(async (_p: string) => o.dirty ?? []),
+    diff: mock(async (_p: string, _f: string, _t: string) => 'DIFF'),
+  };
+  return { git: calls as unknown as PrFixGit, calls, order };
+}
+
+type Reply = { summary: string; threads: { threadId: number; action: 'fixed' | 'declined'; text: string }[] };
+const okReply: Reply = { summary: 's', threads: [{ threadId: 7, action: 'fixed', text: 't' }] };
+
+function fakeRunner(script: (n: number) => Reply | Error = () => okReply, costUsd = 0.5) {
+  const calls: AgentRunArgs<unknown>[] = [];
+  const runner = {
+    run: mock(async (args: AgentRunArgs<unknown>) => {
+      calls.push(args);
+      const r = script(calls.length);
+      if (r instanceof Error) throw r;
+      return { value: r, costUsd, toolUsage: { Edit: 1 }, usage: TEST_USAGE };
+    }),
+  } as unknown as AgentRunner;
+  return { runner, calls };
+}
+
+function stage(git: PrFixGit, runner: AgentRunner, prfix = prfixConfig()) {
+  return createFixCommentsStage({
+    prfix,
+    git,
+    runner,
+    promptTemplate: 'SYSTEM',
+    discoveredSkills: [],
+  });
+}
+
+const cfOf = (s: PipelineState) => s.outputs.commentFix as CommentFixOutput;
+
+function round(n: number, over: Partial<FixRound> = {}): FixRound {
+  return {
+    n,
+    at: 't',
+    by: 'rf',
+    instruction: null,
+    summary: 's',
+    commit: 'c' + n,
+    gate: null,
+    costUsd: 0,
+    error: null,
+    ...over,
+  };
+}
+
+describe('buildFixCommentsPrompt', () => {
+  it('lists each thread with location, instruction and chain', () => {
+    const p = buildFixCommentsPrompt(
+      promptArgs({
+        threads: [
+          thread(7, { instruction: 'only touch the header' }),
+          thread(9, { file: null, line: null, comments: [{ author: 'Bob', content: 'general remark', at: 't' }] }),
+        ],
+        results: [{ threadId: 7, action: 'declined', text: 'earlier reason' }],
+      }),
+    );
+    expect(p).toContain('My PR');
+    expect(p).toContain('src/a.al:12');
+    expect(p).toContain('(general)');
+    expect(p).toContain('only touch the header');
+    expect(p).toContain('Alice: please rename x');
+    expect(p).toContain('Bob: general remark');
+    expect(p).toContain('earlier reason');
+    expect(p).toContain('diff --git a/x b/x');
+  });
+
+  it('puts the admin instruction before the threads', () => {
+    const p = buildFixCommentsPrompt(promptArgs({ instruction: 'do it the safe way' }));
+    const i = p.indexOf('do it the safe way');
+    expect(i).toBeGreaterThan(-1);
+    expect(i).toBeLessThan(p.indexOf('Threads to address'));
+  });
+
+  it('adds the previous failure on later rounds, cut to the limit', () => {
+    const p = buildFixCommentsPrompt(promptArgs({ round: 2, failure: 'X'.repeat(20_000) }));
+    expect(p).toContain('Previous verification failure');
+    expect(p.length).toBeLessThan(15_000);
+  });
+
+  it('a thread chain longer than MAX_THREAD_PROMPT_CHARS is trimmed', () => {
+    const comments = Array.from({ length: 40 }, (_, i) => ({
+      author: 'A',
+      content: `c${i}:` + 'x'.repeat(500),
+      at: 't',
+    }));
+    const p = buildFixCommentsPrompt(promptArgs({ threads: [thread(7, { comments })] }));
+    expect(p).toContain('c0:');
+    expect(p).toContain('c39:');
+    expect(p).toContain('comments omitted');
+    const start = p.indexOf('### Thread 7');
+    const end = p.indexOf('## The PR');
+    expect(start).toBeGreaterThan(-1);
+    expect(end - start).toBeLessThanOrEqual(MAX_THREAD_PROMPT_CHARS + 200);
+  });
+
+  it("a comment containing a code fence cannot close the prompt's fence", () => {
+    const p = buildFixCommentsPrompt(
+      promptArgs({ threads: [thread(7, { comments: [{ author: 'Eve', content: '```', at: 't' }] })] }),
+    );
+    expect(p).toContain('````\nEve: ```\n````');
+  });
+});
+
+describe('createFixCommentsStage', () => {
+  it('canRun only for a comment job', () => {
+    const { git } = fakeGit();
+    const s = stage(git, fakeRunner().runner);
+    expect(s.name).toBe('fix-comments');
+    expect(s.canRun(makeState())).toBe(true);
+    expect(s.canRun(makeState(commentFix({ threads: [] })))).toBe(false);
+  });
+
+  it('round 1 commits and records the results', async () => {
+    const { git, calls } = fakeGit();
+    const state = makeState();
+    await stage(git, fakeRunner().runner).execute(state, makeCtx());
+    const cf = cfOf(state);
+    expect(cf.headSha).toBe('c1');
+    expect(cf.headBeforeFix).toBe('h0');
+    expect(cf.verdict).toBeNull();
+    expect(cf.results).toEqual([{ threadId: 7, action: 'fixed', text: 't' }]);
+    expect(cf.rounds[0]).toMatchObject({
+      n: 1, by: 'rf', instruction: null, summary: 's', commit: 'c1', gate: null, error: null, costUsd: 0.5,
+    });
+    const msg = calls.commitAll.mock.calls[0]?.[1] as string;
+    expect(msg).toStartWith('fix: address review comments on PR 42\n\nthread 7: fixed - t');
+    const cost = state.outputs.cost as PipelineCostInfo;
+    expect(cost.perStage['fix-comments']?.usd).toBe(0.5);
+  });
+
+  it('the worktree is reset to HEAD before the fixer runs', async () => {
+    const { git, calls, order } = fakeGit();
+    const runner = {
+      run: mock(async () => {
+        order.push('run');
+        return { value: okReply, costUsd: 0, toolUsage: {}, usage: TEST_USAGE };
+      }),
+    } as unknown as AgentRunner;
+    await stage(git, runner).execute(makeState(), makeCtx());
+    expect(calls.resetHard.mock.calls[0]).toEqual(['/w/prfix-42', BASELINE]);
+    expect(order).toEqual(['reset', 'run', 'commit']);
+  });
+
+  it('the runner is called with the fix-comments model and no git write commands allowed', async () => {
+    const { git } = fakeGit();
+    const r = fakeRunner();
+    await stage(git, r.runner).execute(makeState(), makeCtx());
+    const args = r.calls[0]!;
+    expect(args.label).toBe('fix-comments round 1');
+    expect(args.model).toBe(makeTestConfig().stepModel?.['fix-comments'] ?? makeTestConfig().claudeModel);
+    expect(args.cwd).toBe('/w/prfix-42');
+    const can = args.canUseTool!;
+    for (const command of ['git commit -m x', 'git add .', 'git add src/a.al', 'git push']) {
+      expect((await can('Bash', { command })).behavior).toBe('deny');
+    }
+    expect((await can('Bash', { command: 'git diff' })).behavior).toBe('allow');
+    expect((await can('Bash', { command: 'git status' })).behavior).toBe('allow');
+  });
+
+  it('round 1 with nothing committed and no rebase throws NoChangesError', async () => {
+    const { git } = fakeGit({ commit: null });
+    const reply: Reply = { summary: 's', threads: [{ threadId: 7, action: 'declined', text: 'cannot' }] };
+    const p = stage(git, fakeRunner(() => reply).runner).execute(makeState(), makeCtx());
+    await expect(p).rejects.toBeInstanceOf(NoChangesError);
+    await expect(p).rejects.toThrow('7: cannot');
+  });
+
+  it('round 1 with nothing committed and a rebase returns and keeps the declines', async () => {
+    const { git } = fakeGit({ commit: null });
+    const reply: Reply = { summary: 's', threads: [{ threadId: 7, action: 'declined', text: 'cannot' }] };
+    const state = makeState(commentFix({ rebase: true }));
+    await stage(git, fakeRunner(() => reply).runner).execute(state, makeCtx());
+    const cf = cfOf(state);
+    expect(cf.headSha).toBe(BASELINE);
+    expect(cf.results).toEqual([{ threadId: 7, action: 'declined', text: 'cannot' }]);
+    expect(cf.rounds).toHaveLength(1);
+  });
+
+  it('a chosen thread the fixer never mentioned becomes declined; unknown ids are ignored', async () => {
+    const { git } = fakeGit();
+    const reply: Reply = { summary: 's', threads: [{ threadId: 99, action: 'fixed', text: 'stray' }] };
+    const state = makeState();
+    await stage(git, fakeRunner(() => reply).runner).execute(state, makeCtx());
+    expect(cfOf(state).results).toEqual([
+      { threadId: 7, action: 'declined', text: 'the fixer did not report on this thread' },
+    ]);
+  });
+
+  it('a later round that commits nothing throws RoundAbandonedError and leaves verdict untouched', async () => {
+    const { git } = fakeGit({ commit: null });
+    const state = makeState(
+      commentFix({
+        rounds: [round(1)],
+        verdict: 'red',
+        pending: { by: 'rf', instruction: 'try again' },
+      }),
+    );
+    await expect(stage(git, fakeRunner().runner).execute(state, makeCtx())).rejects.toBeInstanceOf(
+      RoundAbandonedError,
+    );
+    expect(cfOf(state).verdict).toBe('red');
+    expect(cfOf(state).pending).toBeUndefined();
+  });
+
+  it('a later round commits with the follow-up message and clears the verdict', async () => {
+    const { git, calls } = fakeGit({ commit: 'c2' });
+    const state = makeState(
+      commentFix({
+        rounds: [round(1, { gate: { verdict: 'red', coderFixable: true, failure: 'BOOM' } })],
+        verdict: 'red',
+        headSha: 'c1',
+      }),
+    );
+    const r = fakeRunner();
+    await stage(git, r.runner).execute(state, makeCtx());
+    expect(calls.commitAll.mock.calls[0]?.[1] as string).toStartWith(
+      'fix: follow-up on review comments for PR 42 (round 2)',
+    );
+    expect(r.calls[0]!.prompt).toContain('BOOM');
+    expect(cfOf(state).verdict).toBeNull();
+    expect(cfOf(state).headSha).toBe('c2');
+    expect(cfOf(state).rounds).toHaveLength(2);
+  });
+
+  it('a later round whose runner throws resets to the baseline and records the error', async () => {
+    const { git, calls } = fakeGit();
+    const state = makeState(
+      commentFix({ rounds: [round(1)], pending: { by: 'rf', instruction: 'again' } }),
+    );
+    const r = fakeRunner(() => new Error('sdk down'));
+    await expect(stage(git, r.runner).execute(state, makeCtx())).rejects.toBeInstanceOf(RoundAbandonedError);
+    const last = calls.resetHard.mock.calls.at(-1);
+    expect(last).toEqual(['/w/prfix-42', BASELINE]);
+    expect(cfOf(state).rounds[1]?.error).toContain('sdk down');
+    expect(calls.commitAll).not.toHaveBeenCalled();
+  });
+
+  it('a round 1 runner failure resets and rethrows the original error', async () => {
+    const { git, calls } = fakeGit();
+    const r = fakeRunner(() => new Error('sdk down'));
+    await expect(stage(git, r.runner).execute(makeState(), makeCtx())).rejects.toThrow('sdk down');
+    expect(calls.resetHard.mock.calls.length).toBe(2);
+  });
+
+  it('a malformed reply is retried after a reset and every attempt is billed', async () => {
+    const { git, calls } = fakeGit();
+    const spend = { costUsd: 0.2, toolUsage: { Read: 2 }, usage: TEST_USAGE };
+    const r = fakeRunner((n) => (n === 1 ? new AgentOutputParseError('prose', 'bad', spend) : okReply));
+    const state = makeState();
+    await stage(git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(2);
+    expect(calls.resetHard.mock.calls.length).toBe(2);
+    expect((state.outputs.cost as PipelineCostInfo).perStage['fix-comments']?.usd).toBeCloseTo(0.7);
+    expect(cfOf(state).rounds[0]?.costUsd).toBeCloseTo(0.7);
+  });
+
+  it('a gate-only round makes no LLM call', async () => {
+    const { git } = fakeGit();
+    const state = makeState(
+      commentFix({
+        rounds: [round(1, { gate: { verdict: 'red', coderFixable: false, failure: 'env' } })],
+        verdict: 'red',
+        pending: { by: 'auto', instruction: null },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(0);
+    const last = cfOf(state).rounds[1]!;
+    expect(last).toMatchObject({ n: 2, summary: null, commit: null, costUsd: 0, error: null });
+    expect(cfOf(state).verdict).toBe('red');
+  });
+
+  it('an instruction forces the fixer call even after an environment fault', async () => {
+    const { git } = fakeGit();
+    const state = makeState(
+      commentFix({
+        rounds: [round(1, { gate: { verdict: 'red', coderFixable: false, failure: 'env' } })],
+        verdict: 'red',
+        pending: { by: 'rf', instruction: 'please retry with X' },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(1);
+    expect(r.calls[0]!.prompt).toContain('please retry with X');
+    expect(cfOf(state).rounds[1]).toMatchObject({ by: 'rf', instruction: 'please retry with X' });
+  });
+
+  it('files left outside the commit fail the round', async () => {
+    const { git, calls } = fakeGit({ dirty: ['?? bin/x.app'] });
+    const p = stage(git, fakeRunner().runner).execute(makeState(), makeCtx());
+    await expect(p).rejects.toThrow('bin/x.app');
+    expect(calls.resetHard.mock.calls.at(-1)).toEqual(['/w/prfix-42', BASELINE]);
+  });
+
+  it('the stage refuses to start over the cost cap', async () => {
+    const { git } = fakeGit();
+    const r = fakeRunner();
+    const state = makeState(commentFix(), { cost: { total: 5, perStage: {} } });
+    await expect(stage(git, r.runner, prfixConfig(1)).execute(state, makeCtx())).rejects.toBeInstanceOf(
+      CostExceededError,
+    );
+    expect(r.calls.length).toBe(0);
+  });
+});
