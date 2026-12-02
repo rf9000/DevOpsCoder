@@ -1,8 +1,12 @@
-import { describe, it, expect, mock } from 'bun:test';
+import { afterEach, beforeEach, describe, it, expect, mock } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   MAX_THREAD_PROMPT_CHARS,
   buildFixCommentsPrompt,
   createFixCommentsStage,
+  fixCommentsToolDecision,
   isProtectedPath,
   type BuildFixCommentsPromptArgs,
 } from '../../src/prfix/fix-comments.ts';
@@ -283,7 +287,7 @@ describe('createFixCommentsStage', () => {
     expect(order).toEqual(['reset', 'run', 'commit']);
   });
 
-  it('the runner is called with the fix-comments model and no git write commands allowed', async () => {
+  it('the runner is called with the fix-comments model and no Bash command allowed', async () => {
     const { git } = fakeGit();
     const r = fakeRunner();
     await stage(git, r.runner).execute(makeState(), makeCtx());
@@ -292,11 +296,9 @@ describe('createFixCommentsStage', () => {
     expect(args.model).toBe(makeTestConfig().stepModel?.['fix-comments'] ?? makeTestConfig().claudeModel);
     expect(args.cwd).toBe('/w/prfix-42');
     const can = args.canUseTool!;
-    for (const command of ['git commit -m x', 'git add .', 'git add src/a.al', 'git push']) {
+    for (const command of ['git commit -m x', 'git add .', 'git add src/a.al', 'git push', 'git diff', 'git status', 'ls', '']) {
       expect((await can('Bash', { command })).behavior).toBe('deny');
     }
-    expect((await can('Bash', { command: 'git diff' })).behavior).toBe('allow');
-    expect((await can('Bash', { command: 'git status' })).behavior).toBe('allow');
   });
 
   it('round 1 with nothing committed and no rebase throws NoChangesError', async () => {
@@ -503,6 +505,15 @@ describe('fix-comments pending, protected paths and honest results', () => {
       expect(isProtectedPath(p)).toBe(true);
     }
     for (const p of ['src/Claude.Codeunit.al', 'docs/claude.md.txt', 'src/a.al']) {
+      expect(isProtectedPath(p)).toBe(false);
+    }
+  });
+
+  it('isProtectedPath covers a .git segment, not names that merely start with .git', () => {
+    for (const p of ['.git', '.git/config', 'sub/.git', '.GIT\\config', '/w/prfix-42/.git']) {
+      expect(isProtectedPath(p)).toBe(true);
+    }
+    for (const p of ['.gitignore', '.gitattributes', '.gitmodules', 'src/x.git.al', '.github/workflows/x.yml']) {
       expect(isProtectedPath(p)).toBe(false);
     }
   });
@@ -727,35 +738,32 @@ describe('fix-comments containment', () => {
     'git push',
   ];
 
-  const ALLOWED: string[] = [
-    'git status',
-    'git diff',
-    'git diff HEAD~1 -- src/a.al',
-    'git log -1',
-    'git show HEAD',
-    'git blame src/a.al',
-    'git ls-files',
-    'git rev-parse HEAD',
-    'git mv src/a.al src/b.al',
-    'git rm src/a.al',
-    'grep -rn "procedure Foo" src',
-    'grep -n x src/a.al',
-    'rg -n Foo src',
-    'find src -name *.al',
-    'ls src',
-    'cat src/a.al',
-    'cat /w/prfix-42/src/a.al',
-    'pwd',
-  ];
-
-  it.each(DENIED)('denies %s', async (command) => {
+  it.each([
+    ...DENIED,
+    // Quoting and backslashes defeated the old textual deny rules.
+    "rg '--pre' sh x x.sh",
+    "find . '-delete'",
+    "find . -name x '-fprint' out",
+    'git diff --out\\put=.git',
+  ])('denies %s', async (command) => {
     const can = await stageCanUseTool();
     expect((await can('Bash', { command })).behavior).toBe('deny');
   });
 
-  it.each(ALLOWED)('allows %s', async (command) => {
+  it('denies every tool that runs a process or reaches out, and any tool it does not list', async () => {
     const can = await stageCanUseTool();
-    expect((await can('Bash', { command })).behavior).toBe('allow');
+    for (const tool of ['BashOutput', 'KillShell', 'KillBash', 'PowerShell', 'Task', 'Agent', 'WebFetch', 'WebSearch', 'NotebookEdit', 'mcp__x__y']) {
+      expect((await can(tool, { url: 'https://x', command: 'ls', notebook_path: '/w/prfix-42/a.ipynb' })).behavior).toBe('deny');
+    }
+  });
+
+  it('denies Write and Edit on the .git entry', async () => {
+    const can = await stageCanUseTool();
+    for (const tool of ['Write', 'Edit']) {
+      expect((await can(tool, { file_path: '/w/prfix-42/.git' })).behavior).toBe('deny');
+      expect((await can(tool, { file_path: '/w/prfix-42/.git/config' })).behavior).toBe('deny');
+      expect((await can(tool, { file_path: '.git' })).behavior).toBe('deny');
+    }
   });
 
   it('denies Read and Grep on /proc', async () => {
@@ -769,8 +777,11 @@ describe('fix-comments containment', () => {
     const r = fakeRunner();
     await stage(fakeGit().git, r.runner).execute(makeState(), makeCtx());
     const args = r.calls[0]!;
-    expect(args.tools).toEqual(['Read', 'Grep', 'Glob', 'Bash', 'Skill', 'Edit', 'Write']);
-    expect(args.disallowedTools).toEqual(['NotebookEdit', 'ReportFindings']);
+    expect(args.tools).toEqual(['Read', 'Grep', 'Glob', 'Skill', 'Edit', 'Write']);
+    for (const t of ['Bash', 'BashOutput', 'KillShell', 'KillBash', 'PowerShell', 'Task', 'Agent', 'WebFetch', 'WebSearch', 'NotebookEdit', 'ReportFindings']) {
+      expect(args.disallowedTools).toContain(t);
+    }
+    for (const t of args.tools ?? []) expect(args.disallowedTools).not.toContain(t);
     expect(args.settingSources).toEqual(['project']);
     expect(args.maxTurns).toBe(makeTestConfig().coderMaxTurns);
     expect(typeof args.canUseTool).toBe('function');
@@ -826,5 +837,272 @@ describe('buildFixCommentsPrompt thread location', () => {
     const p = buildFixCommentsPrompt(promptArgs({ threads: [thread(7, { file: 'a/'.repeat(400), line: 1 })] }));
     const heading = p.split('\n').find((l) => l.startsWith('### Thread 7'))!;
     expect(heading.length).toBeLessThan(340);
+  });
+});
+
+describe('buildFixCommentsPrompt without a shell', () => {
+  it('says there is no shell and that the diff is in the prompt; no command is suggested', () => {
+    const p = buildFixCommentsPrompt(promptArgs({ round: 2, failure: 'BOOM' }));
+    expect(p).toContain('no shell');
+    expect(p).toContain('Read, Grep and Glob');
+    expect(p).not.toMatch(/\bBash\b/);
+    expect(p).not.toMatch(/git (status|diff|log|show)/);
+    expect(p).toContain('.git');
+    expect(p).toContain('last build-and-test result');
+    expect(p).not.toContain('The previous round was built and tested');
+  });
+});
+
+describe('fix-comments .git pointer check', () => {
+  const POINTER = 'gitdir: C:/repo/.git/worktrees/prfix-42\n';
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'fixc-git-'));
+    writeFileSync(join(dir, '.git'), POINTER);
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const pointer = (): string => {
+    const p = join(dir, '.git');
+    if (!existsSync(p)) return '<missing>';
+    try {
+      return readFileSync(p, 'utf-8');
+    } catch {
+      return '<not a file>';
+    }
+  };
+
+  /** A git whose every call records the pointer it saw once the fixer has run. */
+  function loggingGit(commit: string | null = 'c1') {
+    const log: string[] = [];
+    const seenAfterRun: string[] = [];
+    const note = (name: string): void => {
+      log.push(name);
+      if (log.includes('run')) seenAfterRun.push(pointer());
+    };
+    const git = {
+      headSha: mock(async () => (note('headSha'), BASELINE)),
+      resetHard: mock(async () => void note('resetHard')),
+      commitAll: mock(async () => (note('commitAll'), commit)),
+      dirtyPaths: mock(async () => (note('dirtyPaths'), [] as string[])),
+      diff: mock(async () => (note('diff'), 'DIFF')),
+    };
+    return { git: git as unknown as PrFixGit, calls: git, log, seenAfterRun };
+  }
+
+  function tamperingRunner(log: string[], tamper: () => void, fail?: Error) {
+    return {
+      run: mock(async () => {
+        log.push('run');
+        tamper();
+        if (fail) throw fail;
+        return { value: okReply, costUsd: 0.5, toolUsage: {}, usage: TEST_USAGE };
+      }),
+    } as unknown as AgentRunner;
+  }
+
+  const stateAt = (cf: CommentFixOutput = commentFix()) =>
+    makeState(cf, { worktree: { path: dir, branch: 'prfix/pr-42', baseSha: 'base0' } });
+
+  it('round 1: a rewritten pointer is restored before any git call and the round fails', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => writeFileSync(join(dir, '.git'), 'gitdir: ./evil\n'));
+    await expect(stage(g.git, runner).execute(stateAt(), makeCtx())).rejects.toThrow(
+      "fix-comments changed the worktree's .git entry",
+    );
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.length).toBeGreaterThan(0);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+    expect(g.calls.commitAll).not.toHaveBeenCalled();
+    expect(g.calls.dirtyPaths).not.toHaveBeenCalled();
+    expect(g.log.at(-1)).toBe('resetHard');
+  });
+
+  it('round 2: a rewritten pointer abandons the round with the error recorded', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => writeFileSync(join(dir, '.git'), 'gitdir: ./evil\n'));
+    const state = stateAt(commentFix({ rounds: [round(1)], pending: { by: 'rf', instruction: 'again' } }));
+    await expect(stage(g.git, runner).execute(state, makeCtx())).rejects.toBeInstanceOf(RoundAbandonedError);
+    expect(cfOf(state).rounds[1]?.error).toBe("fix-comments changed the worktree's .git entry");
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+    expect(g.calls.commitAll).not.toHaveBeenCalled();
+  });
+
+  it('a deleted pointer is restored and fails the round', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => rmSync(join(dir, '.git')));
+    await expect(stage(g.git, runner).execute(stateAt(), makeCtx())).rejects.toThrow(
+      "fix-comments changed the worktree's .git entry",
+    );
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+  });
+
+  it('a pointer replaced by a directory is restored and fails the round', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => {
+      rmSync(join(dir, '.git'));
+      mkdirSync(join(dir, '.git'));
+      writeFileSync(join(dir, '.git', 'config'), '[core]\n\tfsmonitor = evil\n');
+    });
+    await expect(stage(g.git, runner).execute(stateAt(), makeCtx())).rejects.toThrow(
+      "fix-comments changed the worktree's .git entry",
+    );
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+  });
+
+  it('a pointer rewritten by a fixer call that then throws is restored before the reset', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => writeFileSync(join(dir, '.git'), 'gitdir: ./evil\n'), new Error('sdk down'));
+    const state = stateAt(commentFix({ rounds: [round(1)], pending: { by: 'rf', instruction: 'again' } }));
+    await expect(stage(g.git, runner).execute(state, makeCtx())).rejects.toBeInstanceOf(RoundAbandonedError);
+    expect(cfOf(state).rounds[1]?.error).toBe("fix-comments changed the worktree's .git entry");
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+  });
+
+  it('a pointer rewritten by a malformed reply is restored before the retry reset', async () => {
+    const g = loggingGit();
+    const spend = { costUsd: 0.1, toolUsage: {}, usage: TEST_USAGE };
+    const runner = tamperingRunner(
+      g.log,
+      () => writeFileSync(join(dir, '.git'), 'gitdir: ./evil\n'),
+      new AgentOutputParseError('prose', 'bad', spend),
+    );
+    await expect(stage(g.git, runner).execute(stateAt(), makeCtx())).rejects.toThrow(
+      "fix-comments changed the worktree's .git entry",
+    );
+    expect(pointer()).toBe(POINTER);
+    expect(g.seenAfterRun.every((p) => p === POINTER)).toBe(true);
+    expect((runner.run as unknown as { mock: { calls: unknown[] } }).mock.calls.length).toBe(1);
+  });
+
+  it('an unchanged pointer takes the normal flow', async () => {
+    const g = loggingGit();
+    const runner = tamperingRunner(g.log, () => writeFileSync(join(dir, 'a.al'), 'x'));
+    const state = stateAt();
+    await stage(g.git, runner).execute(state, makeCtx());
+    expect(cfOf(state).headSha).toBe('c1');
+    expect(g.calls.commitAll).toHaveBeenCalledTimes(1);
+    expect(pointer()).toBe(POINTER);
+  });
+});
+
+describe('fixCommentsToolDecision confinement', () => {
+  let base: string;
+  let wt: string;
+  let out: string;
+  let skillsDir: string;
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'fixc-conf-'));
+    wt = join(base, 'wt');
+    out = join(base, 'out');
+    skillsDir = join(base, 'orchestrator');
+    mkdirSync(join(wt, 'src'), { recursive: true });
+    writeFileSync(join(wt, 'src', 'a.al'), 'x');
+    writeFileSync(join(wt, '.git'), 'gitdir: x\n');
+    mkdirSync(out);
+    writeFileSync(join(out, 'auth.json'), 'secret');
+    mkdirSync(join(skillsDir, 'skills', 'deploy'), { recursive: true });
+    writeFileSync(join(skillsDir, 'skills', 'deploy', 'SKILL.md'), 'skill');
+    mkdirSync(join(wt, '.claude', 'skills'), { recursive: true });
+    symlinkSync(join(skillsDir, 'skills', 'deploy'), join(wt, '.claude', 'skills', 'deploy'), 'junction');
+    symlinkSync(out, join(wt, 'link'), 'junction');
+  });
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const decide = (tool: string, input: Record<string, unknown>) =>
+    fixCommentsToolDecision(tool, input, { worktree: wt, skillsDir }).behavior;
+
+  it('Read inside the worktree is allowed, relative or absolute', () => {
+    expect(decide('Read', { file_path: join(wt, 'src', 'a.al') })).toBe('allow');
+    expect(decide('Read', { file_path: 'src/a.al' })).toBe('allow');
+    expect(decide('Read', { file_path: join(wt, 'src', 'missing', 'deeper.al') })).toBe('allow');
+  });
+
+  it('Read outside the worktree is denied: absolute, `..`, `~`', () => {
+    expect(decide('Read', { file_path: join(out, 'auth.json') })).toBe('deny');
+    expect(decide('Read', { file_path: '../out/auth.json' })).toBe('deny');
+    expect(decide('Read', { file_path: 'src/../../out/auth.json' })).toBe('deny');
+    expect(decide('Read', { file_path: '~/.continia/auth.json' })).toBe('deny');
+    expect(decide('Read', { file_path: '/proc/self/environ' })).toBe('deny');
+    expect(decide('Read', {})).toBe('deny');
+  });
+
+  it('Read through a junction inside the worktree that points outside is denied', () => {
+    expect(decide('Read', { file_path: join(wt, 'link', 'auth.json') })).toBe('deny');
+    expect(decide('Read', { file_path: 'link/auth.json' })).toBe('deny');
+    expect(decide('Read', { file_path: 'link/not-there.txt' })).toBe('deny');
+  });
+
+  it('Read through a file symlink that points outside is denied (when the platform lets us create one)', () => {
+    try {
+      symlinkSync(join(out, 'auth.json'), join(wt, 'f.txt'), 'file');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw err;
+    }
+    expect(decide('Read', { file_path: 'f.txt' })).toBe('deny');
+  });
+
+  it('Read through the skills junction into the skills source directory is allowed', () => {
+    expect(decide('Read', { file_path: join(wt, '.claude', 'skills', 'deploy', 'SKILL.md') })).toBe('allow');
+    expect(decide('Read', { file_path: join(skillsDir, 'skills', 'deploy', 'SKILL.md') })).toBe('allow');
+  });
+
+  it('the skills junction is denied when no skills directory is configured', () => {
+    expect(
+      fixCommentsToolDecision('Read', { file_path: join(wt, '.claude', 'skills', 'deploy', 'SKILL.md') }, { worktree: wt })
+        .behavior,
+    ).toBe('deny');
+  });
+
+  it('Read of the .git entry is denied', () => {
+    expect(decide('Read', { file_path: join(wt, '.git') })).toBe('deny');
+    expect(decide('Read', { file_path: '.git' })).toBe('deny');
+    expect(decide('Read', { file_path: '.GIT/config' })).toBe('deny');
+    expect(decide('Read', { file_path: '.gitignore' })).toBe('allow');
+  });
+
+  it('Grep: an outside path is denied, no path is allowed', () => {
+    expect(decide('Grep', { pattern: 'x', path: out })).toBe('deny');
+    expect(decide('Grep', { pattern: 'x', path: '..' })).toBe('deny');
+    expect(decide('Grep', { pattern: 'x', path: 'link' })).toBe('deny');
+    expect(decide('Grep', { pattern: 'x', path: '.git' })).toBe('deny');
+    expect(decide('Grep', { pattern: 'x' })).toBe('allow');
+    expect(decide('Grep', { pattern: 'x', path: 'src' })).toBe('allow');
+  });
+
+  it('Glob: an absolute pattern or a `..` segment is denied, a normal pattern allowed', () => {
+    expect(decide('Glob', { pattern: '/etc/*' })).toBe('deny');
+    expect(decide('Glob', { pattern: 'C:\\Users\\*' })).toBe('deny');
+    expect(decide('Glob', { pattern: '../**/*.json' })).toBe('deny');
+    expect(decide('Glob', { pattern: 'src/../../*' })).toBe('deny');
+    expect(decide('Glob', { pattern: '**/*.al', path: out })).toBe('deny');
+    expect(decide('Glob', { pattern: '**/*.al' })).toBe('allow');
+    expect(decide('Glob', { pattern: 'src/**/*.al', path: 'src' })).toBe('allow');
+  });
+
+  it('Write: a parent junction pointing outside the worktree is denied', () => {
+    expect(decide('Write', { file_path: join(wt, 'link', 'new.txt'), content: 'x' })).toBe('deny');
+    expect(decide('Edit', { file_path: 'link/auth.json' })).toBe('deny');
+    expect(decide('Write', { file_path: join(wt, 'src', 'new.al'), content: 'x' })).toBe('allow');
+    expect(decide('Edit', { file_path: 'src/a.al' })).toBe('allow');
+  });
+
+  it('Write never reaches the skills directory, even through its junction', () => {
+    expect(decide('Write', { file_path: join(skillsDir, 'skills', 'deploy', 'x.md') })).toBe('deny');
+  });
+
+  it('Bash and every unlisted tool are denied', () => {
+    expect(decide('Bash', { command: 'ls' })).toBe('deny');
+    expect(decide('WebFetch', { url: 'https://example.com' })).toBe('deny');
+    expect(decide('Skill', { skill: 'deploy' })).toBe('allow');
   });
 });

@@ -1,4 +1,5 @@
-import { isAbsolute, relative, resolve } from 'path';
+import { lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import type { AgentRunner, CanUseToolFn } from '../pipeline/agent-stage.ts';
 import type { Stage } from '../pipeline/stage.ts';
@@ -9,7 +10,6 @@ import {
   type PipelineState,
   type WorktreeContext,
 } from '../types/index.ts';
-import { createBashAllowlist } from '../utils/bash-allowlist.ts';
 import { assertWithinCostCap, createCostTracker } from '../utils/cost-tracker.ts';
 import { redactPat } from '../utils/git-auth.ts';
 import { effortFor, modelFor } from '../utils/model-selection.ts';
@@ -21,7 +21,6 @@ import {
   isAbortError,
   STRUCTURED_OUTPUT_DENIED_TOOLS,
 } from '../pipeline/stages/_stage-helpers.ts';
-import { CODER_BASH_DENY } from '../pipeline/stages/coder-policy.ts';
 import type { PrFixConfig } from './config.ts';
 import type { PrFixGit } from './prfix-git.ts';
 import {
@@ -57,97 +56,224 @@ export const fixCommentsOutputSchema = z.object({
 export type FixCommentsOutput = z.infer<typeof fixCommentsOutputSchema>;
 
 /**
- * The fixer's Bash: read-only inspection of the worktree, plus `git rm`/`git mv`.
- * It is its own list, not a filter of `CODER_BASH_ALLOW`, because thread text is
- * written by any reviewer and the session carries `AZURE_DEVOPS_PAT` in its
- * environment. The coder's list admits `bun|npm|npx run build|lint|typecheck`,
- * and a fixer that may write `package.json` and then run a script runs anything.
- * Nothing here executes a file or a script, and nothing writes: the stage
- * commits with `PrFixGit.commitAll` so the commit carries the bot identity.
- * There is no `continia`: the gate deploys and tests, never the fixer.
+ * The fixer's whole tool set, passed as the SDK's `tools`: the base set of
+ * built-in tools that exist for the call at all. There is no Bash. A textual
+ * command filter cannot be made safe (quoting or a backslash defeated every
+ * word-level deny rule: `rg '--pre' sh`, `find . '-delete'`, `git diff
+ * --out\put=.git`), thread text is written by any reviewer, and the session's
+ * environment holds the PAT. The PR's diff is in the prompt; inspection is
+ * Read/Grep/Glob. The stage commits with `PrFixGit.commitAll`, so the commit
+ * carries the bot identity, and the gate builds and tests, never the fixer.
  */
-export const FIX_COMMENTS_BASH_ALLOW: RegExp[] = [
-  /^git (status|diff|log|show|blame|ls-files|rev-parse)\b/,
-  /^git rm\b/,
-  /^git mv\b/,
-  /^ls\b/,
-  /^cat\b/,
-  /^pwd\b/,
-  /^grep\b/,
-  /^rg\b/,
-  /^find\b/,
-];
+export const FIX_COMMENTS_TOOLS = ['Read', 'Grep', 'Glob', 'Skill', 'Edit', 'Write'] as const;
 
 /**
- * Denied whatever the allow list says, so a later widening of either list
- * cannot bring them back: git writes, every script runner and package manager
- * (also by path, `/usr/bin/node`), shell builtins that run or read things,
- * the verbs that read the process environment, shell expansion (`$`, `%VAR%`,
- * a leading `~`, braces) and `/proc`, and the flags that turn `find` and `rg`
- * into an exec or a write.
+ * Removed from the model's context outright, the belt to `tools`' brace: every
+ * tool that runs a process, reaches the network or spawns another agent, by
+ * each name the SDK has used for it. The runner adds `ALWAYS_DENIED_TOOLS`
+ * (`AskUserQuestion`, `ToolSearch`) to every call itself.
  */
-export const FIX_COMMENTS_BASH_DENY: RegExp[] = [
-  ...CODER_BASH_DENY,
-  /^git add\b/,
-  /^git commit\b/,
-  /^git push\b/,
-  /^(?:\S*[\\/])?(?:bun|bunx|npm|npx|pnpm|pnpx|yarn|node|nodejs|deno|tsx|ts-node|dotnet|pwsh|powershell|python\d*(?:\.\d+)?|py|pip\d*|perl|ruby|php|java|sh|bash|zsh|dash|ksh|fish|cmd|make|cmake|msbuild|continia|alc|al)(?:\.exe)?(?:\s|$)/i,
-  /^(?:xargs|env|printenv|set|export|declare|typeset|source|eval|exec|command|builtin|nohup|sudo|su|timeout|watch|strace|ltrace)(?:\s|$)/,
-  /^\.{1,2}(?:\s|[\\/])/,
-  /^(?:echo|printf)\b/,
-  /\$/,
-  /%[A-Za-z_][A-Za-z0-9_]*%/,
-  /(?:^|\s)~/,
-  /[{}]/,
-  /\/proc(?:\/|\s|$)/i,
-  /^find\b.*\s-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b/,
-  /--pre(?:=|\s|$)/,
-];
+export const FIX_COMMENTS_DENIED_TOOLS = [
+  'Bash',
+  'BashOutput',
+  'KillShell',
+  'KillBash',
+  'TaskOutput',
+  'TaskStop',
+  'PowerShell',
+  'REPL',
+  'Monitor',
+  'Task',
+  'Agent',
+  'Workflow',
+  'WebFetch',
+  'WebSearch',
+  'NotebookEdit',
+] as const;
 
-/** `path` lies at or under `root` (both resolved). */
-function isWithin(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return !rel.startsWith('..') && !isAbsolute(rel);
+const FIX_COMMENTS_TOOL_SET: ReadonlySet<string> = new Set(FIX_COMMENTS_TOOLS);
+
+/** The directories the fixer may read: the worktree, and the skills source tree when configured. */
+export interface FixCommentsRoots {
+  worktree: string;
+  /** `config.skillsSourceDir`: what `skill-wiring` junctions into `.claude/skills`. */
+  skillsDir?: string;
+}
+
+export type FixCommentsToolVerdict = { behavior: 'allow' } | { behavior: 'deny'; message: string };
+
+const IS_WINDOWS = process.platform === 'win32';
+
+function segmentsOf(p: string): string[] {
+  return p.split(/[\\/]+/).filter((s) => s.length > 0);
 }
 
 /**
- * Bash arguments that name a path outside the worktree: absolute, drive-letter,
- * or with `..` that climbs out (a `--flag=value` is judged by its value).
- * Resolution is textual, so a glob such as `/pr?c` is judged as written and
- * refused for being outside, whatever it would expand to.
+ * The real path of `p` (absolute): `realpathSync` on the deepest ancestor that
+ * exists, with the rest appended, so a symlink or junction anywhere above a
+ * not-yet-existing target is still resolved.
  */
-function createBashPathFilter(worktreePath: string): CanUseToolFn {
-  const root = resolve(worktreePath);
-  return async (toolName, input) => {
-    if (toolName !== 'Bash') return { behavior: 'allow' };
-    const command = typeof input.command === 'string' ? input.command : '';
-    for (const raw of command.split(/\s+/).slice(1)) {
-      const token = raw.replace(/^['"]+|['"]+$/g, '');
-      const value = token.startsWith('-') ? (token.includes('=') ? token.slice(token.indexOf('=') + 1) : '') : token;
-      if (value === '') continue;
-      const pathLike = /^(?:[\\/]|[A-Za-z]:[\\/])/.test(value) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
-      if (pathLike && !isWithin(root, resolve(root, value))) {
-        return { behavior: 'deny', message: `Bash may not name a path outside the working directory (use a relative path): ${raw}` };
-      }
+function realPathOf(p: string): string {
+  const rest: string[] = [];
+  let cur = resolve(p);
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...[...rest].reverse());
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolve(p);
+      rest.push(basename(cur));
+      cur = parent;
     }
-    return { behavior: 'allow' };
-  };
+  }
 }
 
-/** `Read`/`Grep`/`Glob` never look into `/proc`: `/proc/self/environ` holds the PAT. */
-function createProcFilter(): CanUseToolFn {
-  return async (toolName, input) => {
-    if (toolName !== 'Read' && toolName !== 'Grep' && toolName !== 'Glob') return { behavior: 'allow' };
-    // Grep's `pattern` is a content regex, not a path.
-    for (const key of toolName === 'Glob' ? ['path', 'pattern'] : ['file_path', 'path']) {
-      const v = input[key];
-      if (typeof v === 'string' && /(?:^|[\\/])proc(?:[\\/]|$)/i.test(v.replace(/\\/g, '/'))) {
-        return { behavior: 'deny', message: `${toolName} on /proc is not allowed: ${v}` };
-      }
-    }
-    return { behavior: 'allow' };
+/** The path of `p` below `root`, or null when it is not at or under it (both real; case-insensitive on Windows). */
+function below(root: string, p: string): string | null {
+  const norm = (s: string) => {
+    const n = s.replace(/\\/g, '/').replace(/\/+$/, '');
+    return IS_WINDOWS ? n.toLowerCase() : n;
   };
+  const r = norm(root);
+  const t = norm(p);
+  if (t === r) return '';
+  return t.startsWith(`${r}/`) ? t.slice(r.length + 1) : null;
 }
+
+const hasGitSegment = (p: string): boolean => segmentsOf(p.toLowerCase()).includes('.git');
+
+/**
+ * Judges one path argument. `..` and a leading `~` are refused as written:
+ * the tool may expand `~` to the home directory, and on Linux `link/..` climbs
+ * from wherever `link` points, which a lexical resolve would not see. Then the
+ * real path must lie inside one of `roots`, and nothing at or under a `.git`
+ * segment may be touched (a linked worktree's gitdir holds nothing the fixer
+ * needs, its `config` may hold credentials, and the pointer is what the
+ * stage's own git calls trust).
+ */
+function judgePath(
+  toolName: string,
+  key: string,
+  raw: string,
+  worktree: string,
+  roots: string[],
+): FixCommentsToolVerdict {
+  const deny = (why: string): FixCommentsToolVerdict => ({
+    behavior: 'deny',
+    message: `${toolName} ${key} ${why}: ${raw}`,
+  });
+  if (raw.trim() === '') return deny('is empty');
+  if (segmentsOf(raw).includes('..')) return deny('may not contain `..`; use a path inside the working directory');
+  if (raw.startsWith('~')) return deny('may not start with `~`');
+  const lexical = resolve(worktree, raw);
+  const real = realPathOf(lexical);
+  const inside = roots.map((root) => below(realPathOf(root), real)).find((rel) => rel !== null);
+  if (inside === undefined) return deny('is outside the working directory');
+  const lexicalRel = below(resolve(worktree), lexical);
+  if (hasGitSegment(inside) || (lexicalRel !== null && hasGitSegment(lexicalRel))) {
+    return deny('is inside .git');
+  }
+  return { behavior: 'allow' };
+}
+
+/**
+ * The fixer's tool decision, pure apart from resolving real paths:
+ * - only `FIX_COMMENTS_TOOLS` are ever allowed (Bash, MCP tools and anything
+ *   else the SDK might offer are refused whatever their input);
+ * - `Read` / `Grep` / `Glob` stay inside the worktree or the skills source
+ *   directory, with symlinks and junctions resolved, never under `.git`;
+ *   `Glob`'s pattern may be neither absolute nor contain `..`;
+ * - `Edit` / `Write` targets must resolve inside the worktree itself (the
+ *   fixer never writes skills). `createPathEscapeFilter` and the protected-path
+ *   filter run before this one.
+ */
+export function fixCommentsToolDecision(
+  toolName: string,
+  input: Record<string, unknown>,
+  roots: FixCommentsRoots,
+): FixCommentsToolVerdict {
+  if (!FIX_COMMENTS_TOOL_SET.has(toolName)) {
+    return { behavior: 'deny', message: `${toolName} is not available to the fix-comments agent` };
+  }
+  const readRoots = [roots.worktree, ...(roots.skillsDir ? [roots.skillsDir] : [])];
+  const str = (key: string): string | undefined => (typeof input[key] === 'string' ? (input[key] as string) : undefined);
+  switch (toolName) {
+    case 'Read': {
+      const p = str('file_path');
+      if (p === undefined) return { behavior: 'deny', message: 'Read call has no file_path' };
+      return judgePath(toolName, 'file_path', p, roots.worktree, readRoots);
+    }
+    case 'Grep': {
+      const p = str('path');
+      return p === undefined ? { behavior: 'allow' } : judgePath(toolName, 'path', p, roots.worktree, readRoots);
+    }
+    case 'Glob': {
+      const pattern = str('pattern') ?? '';
+      if (isAbsolute(pattern) || /^[\\/]/.test(pattern) || /^[A-Za-z]:/.test(pattern) || pattern.startsWith('~')) {
+        return { behavior: 'deny', message: `Glob pattern may not be absolute: ${pattern}` };
+      }
+      if (segmentsOf(pattern).includes('..')) {
+        return { behavior: 'deny', message: `Glob pattern may not contain \`..\`: ${pattern}` };
+      }
+      if (hasGitSegment(pattern)) return { behavior: 'deny', message: `Glob pattern may not look inside .git: ${pattern}` };
+      const p = str('path');
+      return p === undefined ? { behavior: 'allow' } : judgePath(toolName, 'path', p, roots.worktree, readRoots);
+    }
+    case 'Edit':
+    case 'Write': {
+      const p = str('file_path');
+      if (p === undefined) return { behavior: 'deny', message: `${toolName} call has no file_path` };
+      return judgePath(toolName, 'file_path', p, roots.worktree, [roots.worktree]);
+    }
+    default:
+      return { behavior: 'allow' };
+  }
+}
+
+function createConfinementFilter(roots: FixCommentsRoots): CanUseToolFn {
+  return async (toolName, input) => fixCommentsToolDecision(toolName, input, roots);
+}
+
+/** What the worktree's `.git` entry was before the fixer ran. */
+type GitEntry = { kind: 'file'; bytes: Buffer } | { kind: 'dir' } | { kind: 'missing' } | { kind: 'other' };
+
+function readGitEntry(worktreePath: string): GitEntry {
+  const p = join(worktreePath, '.git');
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch {
+    return { kind: 'missing' };
+  }
+  if (st.isFile()) return { kind: 'file', bytes: readFileSync(p) };
+  if (st.isDirectory()) return { kind: 'dir' };
+  return { kind: 'other' };
+}
+
+function sameGitEntry(a: GitEntry, b: GitEntry): boolean {
+  if (a.kind !== b.kind) return false;
+  return a.kind !== 'file' || (b.kind === 'file' && a.bytes.equals(b.bytes));
+}
+
+/**
+ * Puts the recorded `.git` entry back with plain `fs` calls, never git: git
+ * reads that pointer (and the `config` it leads to, `core.fsmonitor` among
+ * the commands it runs) on every call. False when it cannot be restored (the
+ * recorded entry was a directory or a link, which bytes cannot reproduce).
+ */
+function restoreGitEntry(worktreePath: string, recorded: GitEntry): boolean {
+  const p = join(worktreePath, '.git');
+  if (recorded.kind !== 'file' && recorded.kind !== 'missing') return false;
+  try {
+    rmSync(p, { recursive: true, force: true });
+    if (recorded.kind === 'file') writeFileSync(p, recorded.bytes);
+    return sameGitEntry(recorded, readGitEntry(worktreePath));
+  } catch {
+    return false;
+  }
+}
+
+export const GIT_ENTRY_CHANGED = "fix-comments changed the worktree's .git entry";
 
 export interface BuildFixCommentsPromptArgs {
   prId: number;
@@ -244,7 +370,10 @@ export function buildFixCommentsPrompt(a: BuildFixCommentsPromptArgs): string {
 
   if (a.round > 1 && a.failure) {
     s.push('\n## Previous verification failure\n');
-    s.push('The previous round was built and tested and failed. Fix what this requires, in addition to the threads.\n');
+    s.push(
+      'This is the failure from the last build-and-test result, which may be several rounds back. ' +
+        'Fix what it requires, in addition to the threads.\n',
+    );
     s.push(fenced(clip(a.failure, MAX_FAILURE_PROMPT_CHARS)));
   }
 
@@ -277,11 +406,11 @@ export function buildFixCommentsPrompt(a: BuildFixCommentsPromptArgs): string {
   s.push('- Fix only what the chosen threads ask for (and, after a failed verification, what the failure requires).');
   s.push('- Decline a thread rather than guess, and say why.');
   s.push('- Do not weaken or delete tests.');
-  s.push('- Do not run git add, git commit or git push.');
   s.push(
-    '- Bash is for read-only inspection with relative paths (git status/diff/log/show, ls, cat, grep, rg, find). ' +
-      'Nothing builds, tests or runs scripts here: the pipeline builds and tests your change after you stop.',
+    '- You have no shell. Inspect with Read, Grep and Glob, using paths inside the working directory; ' +
+      "the PR's diff is above. The pipeline commits, builds and tests your change after you stop.",
   );
+  s.push('- Never create or change anything under `.claude/` or `.git`, nor `CLAUDE.md` or `.mcp.json`.');
   s.push('- Reply with the JSON object only, with one entry in `threads` per thread above.');
   return s.join('\n');
 }
@@ -299,12 +428,18 @@ const PROTECTED_BASENAMES = new Set(['claude.md', 'claude.local.md', '.mcp.json'
 
 /**
  * Paths the fixer must never create or change: project settings, hooks and
- * memory files that the next session would load with more authority than the
- * Bash allowlist grants. Any depth, case-insensitive, `\` and `/` alike.
+ * memory files that the next session would load with more authority than its
+ * tool filter grants, and the `.git` entry, which every git call the stage
+ * makes reads first (a rewritten `gitdir:` pointer leads git to a `config`
+ * whose `core.fsmonitor` it runs). Any depth, case-insensitive, `\` and `/`
+ * alike. Only the `.git` segment itself: `.gitignore`, `.gitattributes` and
+ * `.gitmodules` stay editable, since an attributes filter or diff driver runs
+ * nothing without config the fixer cannot write, and `.gitmodules` matters
+ * only to submodule commands the stage never runs.
  */
 export function isProtectedPath(p: string): boolean {
   const segments = p.toLowerCase().split(/[\\/]+/).filter((s) => s.length > 0);
-  if (segments.includes('.claude')) return true;
+  if (segments.includes('.claude') || segments.includes('.git')) return true;
   const base = segments.at(-1);
   return base !== undefined && PROTECTED_BASENAMES.has(base);
 }
@@ -413,11 +548,12 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         skills: deps.discoveredSkills,
       });
       const canUseTool = composeCanUseTool([
-        createBashAllowlist({ allow: FIX_COMMENTS_BASH_ALLOW, deny: FIX_COMMENTS_BASH_DENY }),
-        createBashPathFilter(path),
-        createProcFilter(),
         createPathEscapeFilter(path),
         createProtectedPathFilter(),
+        createConfinementFilter({
+          worktree: path,
+          ...(prfix.app.skillsSourceDir ? { skillsDir: prfix.app.skillsSourceDir } : {}),
+        }),
       ]);
       const cost = createCostTracker(state);
       const tools = createToolUsageTracker(state);
@@ -431,6 +567,20 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         throw new RoundAbandonedError(message);
       };
 
+      // The `.git` entry as it was before the fixer ran. Every git call the
+      // stage makes after a fixer call is preceded by `assertGitEntry`: a
+      // rewritten pointer is put back with `fs` before git can read it, and
+      // the round fails like a protected path. The reset after a restore is
+      // safe again; after a failed restore no git command runs at all.
+      const gitEntryBefore = readGitEntry(path);
+      let gitEntryFailed = false;
+      const assertGitEntry = async (): Promise<void> => {
+        if (sameGitEntry(gitEntryBefore, readGitEntry(path))) return;
+        gitEntryFailed = true;
+        const restored = restoreGitEntry(path, gitEntryBefore);
+        await failRound(GIT_ENTRY_CHANGED, restored);
+      };
+
       let value: FixCommentsOutput;
       try {
         let result: FixCommentsOutput | undefined;
@@ -442,8 +592,8 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
               schema: fixCommentsOutputSchema,
               model: modelFor(prfix.app, 'fix-comments'),
               effort: effortFor(prfix.app, 'fix-comments'),
-              tools: ['Read', 'Grep', 'Glob', 'Bash', 'Skill', 'Edit', 'Write'],
-              disallowedTools: ['NotebookEdit', ...STRUCTURED_OUTPUT_DENIED_TOOLS],
+              tools: [...FIX_COMMENTS_TOOLS],
+              disallowedTools: [...FIX_COMMENTS_DENIED_TOOLS, ...STRUCTURED_OUTPUT_DENIED_TOOLS],
               cwd: path,
               systemPromptAppend: deps.promptTemplate,
               settingSources: ['project'],
@@ -470,6 +620,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
               roundCost += err.spend.costUsd;
             }
             if (err instanceof AgentOutputParseError && attempt < MAX_TRANSIENT_RETRIES) {
+              await assertGitEntry();
               await git.resetHard(path, baseline);
               continue;
             }
@@ -478,13 +629,20 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         }
         value = result;
       } catch (err) {
+        // A pointer change outranks whatever the call threw, an abort or the
+        // cost cap included: the failRound it raises (already restored, reset
+        // and recorded) is what propagates.
+        if (gitEntryFailed) throw err;
+        await assertGitEntry();
         await git.resetHard(path, baseline);
         if (err instanceof CostExceededError || isAbortError(err) || ctx.signal.aborted || n === 1) throw err;
         return failRound(errorText(err), false);
       }
 
-      // The tool filter cannot see `git mv` into a protected path, so look at
-      // what the fixer left behind before anything is committed.
+      await assertGitEntry();
+
+      // The tool filter judges paths as the tools name them; look at what the
+      // fixer actually left behind before anything is committed.
       const protectedPaths = (await git.dirtyPaths(path)).flatMap(protectedEntryPaths);
       if (protectedPaths.length > 0) {
         return failRound(`fix-comments changed a protected path: ${[...new Set(protectedPaths)].join(', ')}`);
