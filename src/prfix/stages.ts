@@ -320,7 +320,13 @@ export function createPrWorktreeStage(deps: {
   };
 }
 
-/** Pushes the rebased head, leased on the head we rebased (a moved remote fails the push). */
+/**
+ * Pushes the worktree head. After a rebase (a rebase-only job, or a comment job
+ * with `rebase: true`): leased on the head we rebased, so a moved remote fails
+ * the push. A comment job without a rebase: a plain push of the comment-fix
+ * head, which only adds commits on the PR head and must fast-forward (no force
+ * of any kind), so the remote refuses it when a developer pushed meanwhile.
+ */
 export function createPushRebasedStage(deps: { git: PrFixGit }): Stage {
   return {
     name: 'push-rebased',
@@ -345,8 +351,9 @@ export function createPushRebasedStage(deps: { git: PrFixGit }): Stage {
           expectedRemoteSha: (commentFix as CommentFixOutput).startHead,
         });
       }
-      // From here on the remote branch is the rebased one: fixPr reports any
-      // later failure as `rebased` rather than claiming nothing changed.
+      // From here on the remote branch is the pushed one: fixPr reports any
+      // later failure as `rebased` / `comments-fixed` rather than claiming
+      // nothing changed.
       state.outputs.pushed = true;
       return state;
     },

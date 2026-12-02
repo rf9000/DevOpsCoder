@@ -22,7 +22,11 @@ export interface PrFixConfig {
   ninjaGitIdentity?: NinjaGitIdentity;
   /** A dashboard run awaiting approval is rejected after this many hours (`PRFIX_APPROVAL_TTL_HOURS`). */
   approvalTtlHours: number;
-  /** Comment-fix attempts per run (`PRFIX_COMMENT_FIX_ATTEMPTS`); 0 turns comment fixing off. */
+  /**
+   * Automatic fix rounds a comment job's first run may add after a coder-fixable
+   * red gate (`PRFIX_COMMENT_FIX_ATTEMPTS`). 0 turns the automatic round off;
+   * comment fixing itself, and rounds the admin requests, still run.
+   */
   commentFixAttempts: number;
 }
 

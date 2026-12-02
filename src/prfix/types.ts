@@ -150,8 +150,10 @@ export interface ReservedId {
 
 /**
  * The sha the branch ends at: what push-rebased pushed (or would have, in a
- * dry run), else the renumber commit, else the rebase's head. The outcome's
- * `newHead` and the success comment both use it.
+ * dry run; a rebase's lease push or a comment job's plain push alike), else a
+ * comment job's fix head (`commentFix.headSha`, on top of any rebase), else the
+ * renumber commit, else the rebase's head, else a comment job's intake head.
+ * The outcome's `newHead`, the review and the success comment all use it.
  */
 export function finalHeadSha(outputs: Record<string, unknown>): string | null {
   if (typeof outputs.pushedCommit === 'string') return outputs.pushedCommit;
@@ -215,7 +217,12 @@ export interface PrFixReview {
   rounds?: FixRound[];
   /** `git diff <head before fix-comments> <newHead>`, capped. */
   fixDiff?: string;
-  /** Why the held head is red (or why the last round failed); null when green. */
+  /**
+   * Why the held head is red: the failure of the last gate that judged it, or,
+   * for a head no gate has judged, `not verified` / `interrupted before
+   * verification`. Null when green. Never a round's own error, which stays in
+   * `rounds[].error`.
+   */
   failure?: string | null;
 }
 

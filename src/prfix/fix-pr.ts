@@ -518,7 +518,7 @@ async function plainOutcome(
   let err = runErr;
   if (err === null) {
     if (state.cancelled && state.outputs.pushed === true) {
-      logger.warn(`fix-pr: cancelled after the rebased branch was pushed; reporting PR ${pullRequestId} as ${pushedStatus(state.outputs)}`);
+      logger.warn(`fix-pr: cancelled after the branch was pushed; reporting PR ${pullRequestId} as ${pushedStatus(state.outputs)}`);
       return { outcome: build(pushedStatus(state.outputs), null) };
     }
     if (state.cancelled) return { outcome: build('cancelled', 'cancelled') };
@@ -547,7 +547,7 @@ async function plainOutcome(
   if (state.outputs.pushed === true) {
     const stage = state.terminalError?.stage ?? 'fix-pr';
     const pushed = pushedStatus(state.outputs);
-    logger.warn(`fix-pr: ${stage} failed after the rebased branch was pushed; reporting PR ${pullRequestId} as ${pushed} :: ${message}`);
+    logger.warn(`fix-pr: ${stage} failed after the branch was pushed; reporting PR ${pullRequestId} as ${pushed} :: ${message}`);
     return { outcome: build(pushed, null) };
   }
   if (status === 'up-to-date' || status === 'no-changes') return { outcome: build(status, null) };
