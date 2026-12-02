@@ -5,6 +5,75 @@ export interface PrFixInput {
   pullRequestId: number;
   repository: string;
   pr: PullRequestDetails;
+  /** Comment threads to fix; empty or absent for a rebase-only job. */
+  threads?: ThreadChoice[];
+  /** A comment job rebases only when this is true; a rebase-only job always does. */
+  rebase?: boolean;
+}
+
+export type ThreadAction = 'fixed' | 'declined';
+
+export interface ThreadResult {
+  threadId: number;
+  action: ThreadAction;
+  text: string;
+}
+
+export interface GateSummary {
+  verdict: 'green' | 'red';
+  coderFixable: boolean;
+  failure: string | null;
+}
+
+export interface FixRound {
+  n: number;
+  at: string;
+  /** The user, or 'auto'. */
+  by: string;
+  instruction: string | null;
+  /** The fixer's; null when no fixer call ran. */
+  summary: string | null;
+  commit: string | null;
+  gate: GateSummary | null;
+  /** Spend of this round's fixer call. */
+  costUsd: number;
+  error: string | null;
+}
+
+/** `state.outputs.commentFix` */
+export interface CommentFixOutput {
+  /** The rebase stages run. */
+  rebase: boolean;
+  /** The PR head at intake. */
+  startHead: string;
+  /** HEAD when fix-comments first ran; '' until then. */
+  headBeforeFix: string;
+  /** HEAD after the last completed fix commit; '' until fix-comments ran. */
+  headSha: string;
+  threads: ThreadSnapshot[];
+  dropped: DroppedThread[];
+  /** Latest per thread. */
+  results: ThreadResult[];
+  rounds: FixRound[];
+  /** null: the current head has not been through the gate. */
+  verdict: 'green' | 'red' | null;
+  /** The next round to run; set by the caller, consumed by fix-comments. Absent for round 1. */
+  pending?: { by: string; instruction: string | null };
+}
+
+function commentFixOf(outputs: Record<string, unknown>): CommentFixOutput | undefined {
+  return outputs.commentFix as CommentFixOutput | undefined;
+}
+
+/** The job fixes comment threads: `commentFix` holds at least one. */
+export function isCommentJob(outputs: Record<string, unknown>): boolean {
+  return (commentFixOf(outputs)?.threads?.length ?? 0) > 0;
+}
+
+/** No `commentFix` (a rebase-only job), or one that asked for the rebase. */
+export function wantsRebase(outputs: Record<string, unknown>): boolean {
+  const cf = commentFixOf(outputs);
+  return cf === undefined || cf.rebase;
 }
 
 export interface ConflictResolution {
@@ -73,9 +142,13 @@ export interface ReservedId {
  */
 export function finalHeadSha(outputs: Record<string, unknown>): string | null {
   if (typeof outputs.pushedCommit === 'string') return outputs.pushedCommit;
+  const cf = commentFixOf(outputs);
+  if (cf?.headSha) return cf.headSha;
   const renumber = outputs.renumber as RenumberOutput | undefined;
   if (renumber?.commit) return renumber.commit;
-  return (outputs.rebase as RebaseOutput | undefined)?.newHeadSha ?? null;
+  const rebased = (outputs.rebase as RebaseOutput | undefined)?.newHeadSha;
+  if (rebased !== undefined) return rebased;
+  return cf?.startHead || null;
 }
 
 export type PrFixStatus =
@@ -93,7 +166,11 @@ export type PrFixStatus =
   /** Hold mode: verified and rebased, waiting for Approve before the push. `ok`. */
   | 'awaiting-approval'
   /** A held result was rejected: nothing pushed. Not `ok`. */
-  | 'rejected';
+  | 'rejected'
+  /** A comment job's fix was committed and verified. */
+  | 'comments-fixed'
+  /** A comment job that produced no change. Not `ok`. */
+  | 'no-changes';
 
 /** What a held (`awaiting-approval`) result shows the approver. */
 export interface PrFixReview {
@@ -130,6 +207,16 @@ export interface PrFixOutcome {
 /** The PR branch already contains its target; nothing to rebase. */
 export class PrUpToDateError extends Error {
   override readonly name = 'PrUpToDateError';
+}
+
+/** A comment job with nothing to change: every chosen thread was dropped, or the fixer changed nothing. */
+export class NoChangesError extends Error {
+  override readonly name = 'NoChangesError';
+}
+
+/** A round that changed nothing or whose fixer call failed: the job stays held on its previous verdict. */
+export class RoundAbandonedError extends Error {
+  override readonly name = 'RoundAbandonedError';
 }
 
 /** The rebase would need more conflict resolution than the configured caps allow. */

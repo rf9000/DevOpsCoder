@@ -159,6 +159,20 @@ describe('createRebaseStage', () => {
     expect(stage(git, fakeRunner().runner).name).toBe('rebase-onto-target');
   });
 
+  it('canRun is false for a comment job without rebase, true otherwise', () => {
+    const { git } = fakeGit({ start: done });
+    const s = stage(git, fakeRunner().runner);
+    const withCf = (cf: { rebase: boolean; threads: unknown[] }) => {
+      const state = makeState();
+      state.outputs.commentFix = cf;
+      return state;
+    };
+    const thread = { threadId: 7 };
+    expect(s.canRun(makeState())).toBe(true);
+    expect(s.canRun(withCf({ rebase: false, threads: [thread] }))).toBe(false);
+    expect(s.canRun(withCf({ rebase: true, threads: [thread] }))).toBe(true);
+  });
+
   it('clean rebase makes no agent call and records commitsReplayed', async () => {
     const { git, calls } = fakeGit({ start: done });
     const r = fakeRunner();

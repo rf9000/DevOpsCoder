@@ -34,13 +34,18 @@ function ninjaAuthError(serverText: string): Error {
 }
 import type { PrFixGit, RebaseStep } from './prfix-git.ts';
 import { resolveConflict } from './resolver.ts';
+import { resolveChoices } from './threads.ts';
 import {
   ConflictCapError,
   IdCollisionError,
   finalHeadSha,
+  isCommentJob,
   MergeCommitsError,
+  NoChangesError,
   PrUpToDateError,
   UnresolvedConflictError,
+  wantsRebase,
+  type CommentFixOutput,
   type ConflictResolution,
   type PrFixInput,
   type RebaseOutput,
@@ -80,7 +85,7 @@ export function createRebaseStage(deps: {
 
   return {
     name: REBASE_STAGE,
-    canRun: () => true,
+    canRun: (state) => wantsRebase(state.outputs),
     async execute(state, ctx) {
       const worktree = state.outputs.worktree as (WorktreeContext & { targetSha: string }) | undefined;
       const input = state.outputs.prFixInput as PrFixInput | undefined;
@@ -231,6 +236,27 @@ export function createPrIntakeStage(deps: { ado: AdoClient }): Stage {
         throw new Error(`PR ${input.pullRequestId} has no source/target branch`);
       }
       state.outputs.prFixInput = { ...input, pr } satisfies PrFixInput;
+      if (input.threads && input.threads.length > 0) {
+        const all = await deps.ado.listPullRequestThreads(input.repository, input.pullRequestId, { signal: ctx.signal });
+        const { threads, dropped } = resolveChoices(all, input.threads);
+        const commentFix: CommentFixOutput = {
+          rebase: input.rebase === true,
+          startHead: pr.headCommit,
+          headBeforeFix: '',
+          headSha: '',
+          threads,
+          dropped,
+          results: [],
+          rounds: [],
+          verdict: null,
+        };
+        state.outputs.commentFix = commentFix;
+        if (threads.length === 0 && !commentFix.rebase) {
+          throw new NoChangesError(
+            `every chosen thread was dropped: ${dropped.map((d) => `${d.threadId}: ${d.reason}`).join('; ')}`,
+          );
+        }
+      }
       // build-and-test requires a wiContext; it reads only id and title.
       state.outputs.wiContext = {
         id: input.pullRequestId,
@@ -276,7 +302,17 @@ export function createPrWorktreeStage(deps: {
       for (const dir of ctx.config.worktreeOverlayDirs ?? []) {
         overlay(dir, wt.path);
       }
-      if (await deps.git.isUpToDate(wt.path, wt.targetSha)) {
+      const upToDate = await deps.git.isUpToDate(wt.path, wt.targetSha);
+      if (isCommentJob(state.outputs)) {
+        const cf = state.outputs.commentFix as CommentFixOutput;
+        if (cf.rebase && upToDate) cf.rebase = false;
+        if (!cf.rebase) {
+          // The fix is diffed against where the PR forked, not the old head.
+          state.outputs.worktree = { ...wt, baseSha: await deps.git.mergeBase(wt.path, wt.targetSha) };
+        }
+        return state;
+      }
+      if (upToDate) {
         throw new PrUpToDateError(`PR ${pullRequestId} already contains ${pr.targetRefName.replace(/^refs\/heads\//, '')}`);
       }
       return state;
@@ -572,7 +608,7 @@ export function createRenumberStage(deps: { git: PrFixGit; prfix: PrFixConfig; n
   return {
     name: RENUMBER_STAGE,
     costFree: true,
-    canRun: () => true,
+    canRun: (state) => wantsRebase(state.outputs),
     async execute(state, ctx) {
       if (!prfix.renumberCollisions) return state;
       const worktree = state.outputs.worktree as (WorktreeContext & { targetSha: string }) | undefined;

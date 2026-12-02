@@ -11,7 +11,16 @@ import {
 } from '../../src/prfix/stages.ts';
 import { renderSuccessComment } from '../../src/prfix/comment.ts';
 import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
-import { PrUpToDateError, type PrFixInput, type RebaseOutput } from '../../src/prfix/types.ts';
+import {
+  NoChangesError,
+  PrUpToDateError,
+  finalHeadSha,
+  isCommentJob,
+  type CommentFixOutput,
+  type PrFixInput,
+  type RebaseOutput,
+} from '../../src/prfix/types.ts';
+import type { PullRequestThread } from '../../src/types/index.ts';
 import type { AdoClient } from '../../src/sdk/azure-devops-client.ts';
 import type { PipelineContext } from '../../src/pipeline/stage.ts';
 import type { PipelineState, PullRequestDetails, WorktreeContext } from '../../src/types/index.ts';
@@ -100,13 +109,129 @@ describe('pr-intake', () => {
   });
 });
 
+function thread(id: number, status: string): PullRequestThread {
+  return {
+    id,
+    status,
+    isDeleted: false,
+    filePath: '/a.al',
+    line: 3,
+    comments: [{ id: 1, author: 'Ann', content: 'fix', publishedAt: '2026-11-01T00:00:00Z', isText: true, isDeleted: false }],
+  };
+}
+
+function commentFix(over: Partial<CommentFixOutput> = {}): CommentFixOutput {
+  return {
+    rebase: false,
+    startHead: 'start00',
+    headBeforeFix: '',
+    headSha: '',
+    threads: [
+      { threadId: 7, file: '/a.al', line: 3, firstCommentId: 1, comments: [], instruction: null },
+    ],
+    dropped: [],
+    results: [],
+    rounds: [],
+    verdict: null,
+    ...over,
+  };
+}
+
+describe('finalHeadSha with a comment fix', () => {
+  it('prefers the comment-fix head over the renumber commit', () => {
+    const out = {
+      commentFix: commentFix({ headSha: 'fix0000' }),
+      renumber: { commit: 'ren0000', renumbered: [], reserved: [] },
+      rebase: REBASE,
+    };
+    expect(finalHeadSha(out)).toBe('fix0000');
+  });
+
+  it('falls back to startHead when nothing else is set', () => {
+    expect(finalHeadSha({ commentFix: commentFix() })).toBe('start00');
+    expect(finalHeadSha({})).toBeNull();
+  });
+});
+
+describe('pr-intake comment threads', () => {
+  function adoWithThreads(threads: PullRequestThread[]) {
+    const listPullRequestThreads = mock(async (_r: string, _id: number, _o?: unknown) => threads);
+    const { ado } = fakeAdo(PR);
+    (ado as unknown as { listPullRequestThreads: unknown }).listPullRequestThreads = listPullRequestThreads;
+    return { ado, listPullRequestThreads };
+  }
+  const inputWith = (extra: Record<string, unknown>) => ({ pullRequestId: 42, repository: 'repo', ...extra });
+
+  it('snapshots chosen threads into commentFix', async () => {
+    const { ado } = adoWithThreads([thread(7, 'active'), thread(9, 'fixed')]);
+    const state = makeState({ prFixInput: inputWith({ threads: [{ threadId: 7, instruction: 'x' }, { threadId: 9 }] }) });
+    const out = await createPrIntakeStage({ ado }).execute(state, makeCtx());
+    const cf = out.outputs.commentFix as CommentFixOutput;
+    expect(cf.threads.length).toBe(1);
+    expect(cf.dropped[0]?.threadId).toBe(9);
+    expect(cf.startHead).toBe(PR.headCommit);
+    expect(cf.rebase).toBe(false);
+    expect(cf.headSha).toBe('');
+    expect(cf.verdict).toBeNull();
+  });
+
+  it('throws NoChangesError when every thread is dropped and rebase is off', async () => {
+    const { ado } = adoWithThreads([thread(9, 'fixed')]);
+    const state = makeState({ prFixInput: inputWith({ threads: [{ threadId: 9 }] }) });
+    const p = createPrIntakeStage({ ado }).execute(state, makeCtx());
+    await expect(p).rejects.toBeInstanceOf(NoChangesError);
+    await expect(
+      createPrIntakeStage({ ado }).execute(makeState({ prFixInput: inputWith({ threads: [{ threadId: 9 }] }) }), makeCtx()),
+    ).rejects.toThrow(/every chosen thread was dropped: 9: /);
+  });
+
+  it('does not throw with rebase on, and the job is not a comment job', async () => {
+    const { ado } = adoWithThreads([thread(9, 'fixed')]);
+    const state = makeState({ prFixInput: inputWith({ threads: [{ threadId: 9 }], rebase: true }) });
+    const out = await createPrIntakeStage({ ado }).execute(state, makeCtx());
+    expect((out.outputs.commentFix as CommentFixOutput).rebase).toBe(true);
+    expect(isCommentJob(out.outputs)).toBe(false);
+  });
+
+  it('without threads does not call listPullRequestThreads', async () => {
+    const { ado, listPullRequestThreads } = adoWithThreads([]);
+    const out = await createPrIntakeStage({ ado }).execute(makeState(), makeCtx());
+    expect(listPullRequestThreads.mock.calls.length).toBe(0);
+    expect(out.outputs.commentFix).toBeUndefined();
+  });
+});
+
 describe('pr-worktree', () => {
   const wt = { path: '/w/p', branch: 'b', baseSha: 'head000', targetSha: 'target0' };
   const gitOf = (upToDate: boolean) =>
     ({
       createWorktree: mock(async (_a: unknown) => wt),
       isUpToDate: mock(async (_p: string, _t: string) => upToDate),
+      mergeBase: mock(async (_p: string, _t: string) => 'merge00'),
     }) as unknown as PrFixGit;
+
+  it('sets baseSha to the merge base for a comment job without rebase, even when up to date', async () => {
+    const git = gitOf(true);
+    const state = makeState({ prFixInput: FULL_INPUT, commentFix: commentFix({ rebase: false }) });
+    const out = await createPrWorktreeStage({ git }).execute(state, makeCtx());
+    expect((git.mergeBase as ReturnType<typeof mock>).mock.calls[0]).toEqual(['/w/p', 'target0']);
+    expect((out.outputs.worktree as WorktreeContext).baseSha).toBe('merge00');
+  });
+
+  it('turns rebase off for an up-to-date comment job', async () => {
+    const git = gitOf(true);
+    const state = makeState({ prFixInput: FULL_INPUT, commentFix: commentFix({ rebase: true }) });
+    const out = await createPrWorktreeStage({ git }).execute(state, makeCtx());
+    expect((out.outputs.commentFix as CommentFixOutput).rebase).toBe(false);
+  });
+
+  it('keeps rebase on for a comment job that is behind its target', async () => {
+    const git = gitOf(false);
+    const state = makeState({ prFixInput: FULL_INPUT, commentFix: commentFix({ rebase: true }) });
+    const out = await createPrWorktreeStage({ git }).execute(state, makeCtx());
+    expect((out.outputs.commentFix as CommentFixOutput).rebase).toBe(true);
+    expect((out.outputs.worktree as WorktreeContext).baseSha).toBe('head000');
+  });
 
   it('creates the worktree and records it', async () => {
     const git = gitOf(false);

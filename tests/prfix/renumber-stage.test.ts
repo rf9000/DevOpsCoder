@@ -178,6 +178,18 @@ describe('createRenumberStage', () => {
     expect(s.costFree).toBe(true);
   });
 
+  it('canRun is false for a comment job without rebase, true otherwise', () => {
+    const s = stage(fakeGit().git, fakeNinja([]).factory);
+    const withCf = (cf: { rebase: boolean }) => {
+      const state = makeState();
+      state.outputs.commentFix = { ...cf, threads: [{ threadId: 7 }] };
+      return state;
+    };
+    expect(s.canRun(makeState())).toBe(true);
+    expect(s.canRun(withCf({ rebase: false }))).toBe(false);
+    expect(s.canRun(withCf({ rebase: true }))).toBe(true);
+  });
+
   it('no collisions: no Ninja factory call, no commit', async () => {
     put('base-application/app.json', APP_JSON);
     put(EXPORT_HASH, EXPORT_HASH_TEXT);
