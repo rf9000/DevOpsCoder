@@ -1,4 +1,5 @@
 import { CostExceededError, VerificationFailedError, type PipelineState, type VerificationOutput } from '../types/index.ts';
+import { redactPat } from '../utils/git-auth.ts';
 import { AL_ERROR_LINE } from './comment.ts';
 import type { GateSummary } from './types.ts';
 
@@ -101,9 +102,15 @@ function failedTestLines(verification: VerificationOutput | undefined): string[]
  *
  * "Raised at a gate stage" is read from `state.terminalError.stage`, which the
  * orchestrator records before rethrowing. A cost cap is never a gate verdict.
- * The PAT is not redacted here; the caller does that.
+ * With `pat`, the PAT is redacted before the text is cut, so no prefix of it
+ * can survive at the cut.
  */
-export function gateSummary(state: PipelineState, err: unknown | null, worktreePath?: string): GateSummary | null {
+export function gateSummary(
+  state: PipelineState,
+  err: unknown | null,
+  worktreePath?: string,
+  pat = '',
+): GateSummary | null {
   if (err === null || err === undefined) return { verdict: 'green', coderFixable: false, failure: null };
   if (err instanceof CostExceededError) return null;
   const stage = state.terminalError?.stage;
@@ -114,7 +121,7 @@ export function gateSummary(state: PipelineState, err: unknown | null, worktreeP
     const verification = state.outputs.verification as VerificationOutput | undefined;
     lines.push(...alErrorLines(verification, 10, worktreePath), ...failedTestLines(verification));
   }
-  const text = lines.join('\n');
+  const text = redactPat(lines.join('\n'), pat);
   const failure = text.length <= MAX_GATE_FAILURE_CHARS ? text : `${text.slice(0, MAX_GATE_FAILURE_CHARS - 16)}\n[... cut]`;
   return { verdict: 'red', coderFixable, failure };
 }

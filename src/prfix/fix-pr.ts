@@ -10,6 +10,7 @@ import {
   type EnvironmentOutput,
   type PipelineCostInfo,
   type PipelineState,
+  type PullRequestDetails,
   type VerificationOutput,
   type WorktreeContext,
 } from '../types/index.ts';
@@ -131,6 +132,10 @@ function messageOf(err: unknown): string {
  */
 export async function fixPr(deps: FixPrDeps): Promise<PrFixOutcome> {
   const { pullRequestId } = deps;
+  // Without the stage the choices would be dropped silently and the job run as a rebase.
+  if (deps.threads && deps.threads.length > 0 && !deps.stages.some((s) => s.name === 'fix-comments')) {
+    throw new Error('fix-pr: thread choices were passed to a pipeline without fix-comments');
+  }
   const now = deps.now ?? (() => new Date());
   const state = createInitialState(pullRequestId, `pr-${pullRequestId}`, now());
   const input: Pick<PrFixInput, 'pullRequestId' | 'repository' | 'threads' | 'rebase'> = {
@@ -162,37 +167,30 @@ export async function retryPrFix(
   const state = loadHeld(deps);
   if (!isCommentJob(state.outputs)) throw new Error(`PR ${deps.pullRequestId} has no chosen threads; nothing to fix`);
   const cf = state.outputs.commentFix as CommentFixOutput;
-  const now = deps.now ?? (() => new Date());
-  const { by, instruction } = deps;
   const cap = deps.prfix.app.maxCostUsdPerWi;
   const total = (state.outputs.cost as PipelineCostInfo | undefined)?.total ?? 0;
   if (total > cap) {
-    cf.rounds.push({
-      n: cf.rounds.length + 1,
-      at: now().toISOString(),
-      by,
-      instruction,
-      summary: null,
-      commit: null,
-      gate: null,
-      costUsd: 0,
-      error: `cost cap reached ($${total.toFixed(2)} of $${cap.toFixed(2)})`,
-    });
-    deps.store.save(state);
-    deps.logger.warn(`fix-pr: PR ${deps.pullRequestId} round refused: cost cap reached`);
-    const outcome = await commentHoldOutcome(deps, state);
-    if (outcome.status === 'awaiting-approval') await persistHold(deps, state);
-    return outcome;
+    return refuseRound(deps, state, `cost cap reached ($${total.toFixed(2)} of $${cap.toFixed(2)})`);
+  }
+
+  // A PR that cannot be read says nothing about the job: the round is refused
+  // and the job stays held. Only what the read shows can end it (below).
+  const input = state.outputs.prFixInput as Partial<PrFixInput> | undefined;
+  let pr: PullRequestDetails;
+  try {
+    pr = await deps.ado.getPullRequest(input?.repository ?? deps.prfix.app.repositoryName, deps.pullRequestId);
+  } catch (err) {
+    return refuseRound(deps, state, `could not read PR ${deps.pullRequestId}: ${redactPat(messageOf(err), deps.prfix.app.pat)}`);
   }
 
   const wt = state.outputs.worktree as WorktreeContext;
   await deps.git.resetHard(wt.path, cf.headSha);
-  cf.pending = { by, instruction };
+  cf.pending = { by: deps.by, instruction: deps.instruction };
   clearRunMarks(state);
   state.currentStage = 'fix-comments';
   deps.store.save(state);
   const precheck = async (): Promise<void> => {
-    await checkBeforeRound(deps, state.outputs);
+    checkBeforeRound(deps, cf, pr);
     // env-provision may recreate the environment a green hold deleted, and a
     // later green hold must be able to delete it again. Only past the check:
     // a refused round must not try to delete an environment that is gone.
@@ -201,16 +199,39 @@ export async function retryPrFix(
   return concludeRun(deps, state, deps.roundStages, true, precheck, true);
 }
 
+/** Records a round that ran nothing, with `error`, and returns the job held as it was. */
+async function refuseRound(
+  deps: FixPrDeps & { by: string; instruction: string | null },
+  state: PipelineState,
+  error: string,
+): Promise<PrFixOutcome> {
+  const cf = state.outputs.commentFix as CommentFixOutput;
+  const now = deps.now ?? (() => new Date());
+  cf.rounds.push({
+    n: cf.rounds.length + 1,
+    at: now().toISOString(),
+    by: deps.by,
+    instruction: deps.instruction,
+    summary: null,
+    commit: null,
+    gate: null,
+    costUsd: 0,
+    error,
+  });
+  deps.store.save(state);
+  deps.logger.warn(`fix-pr: PR ${deps.pullRequestId} round refused: ${error}`);
+  const outcome = await commentHoldOutcome(deps, state);
+  if (outcome.status === 'awaiting-approval') await persistHold(deps, state);
+  return outcome;
+}
+
 /**
- * What a round re-checks before it spends anything: the PR is still active
- * (an error ending, as for approve) and its remote head is still the head read
- * at intake (`HeadMovedError`, ending `head-moved`): a developer push is never
- * built on or overwritten.
+ * What a round re-checks, from the PR it read, before it spends anything: the
+ * PR is still active (an error ending, as for approve) and its remote head is
+ * still the head read at intake (`HeadMovedError`, ending `head-moved`): a
+ * developer push is never built on or overwritten.
  */
-async function checkBeforeRound(deps: FixPrDeps, outputs: Record<string, unknown>): Promise<void> {
-  const cf = outputs.commentFix as CommentFixOutput;
-  const input = outputs.prFixInput as Partial<PrFixInput> | undefined;
-  const pr = await deps.ado.getPullRequest(input?.repository ?? deps.prfix.app.repositoryName, deps.pullRequestId);
+function checkBeforeRound(deps: FixPrDeps, cf: CommentFixOutput, pr: PullRequestDetails): void {
   if (pr.status !== 'active') throw new Error(`PR ${deps.pullRequestId} is ${pr.status}; not fixed`);
   if (pr.headCommit !== cf.startHead) {
     throw new HeadMovedError(pr.sourceRefName.replace(/^refs\/heads\//, ''), cf.startHead, pr.headCommit);
@@ -258,7 +279,16 @@ export async function approvePrFix(deps: FixPrDeps & { finishStages: Stage[] }):
   delete state.cancelled;
   delete state.completedAt;
   deps.store.save(state);
-  return concludeRun(deps, state, deps.finishStages, false, () => checkBeforeApprovedPush(deps, state.outputs));
+  const precheck = async (): Promise<void> => {
+    // A restart between a round's commit and its end-of-stage save can leave
+    // the worktree past the held head; approve pushes the held head, so it
+    // resets there first. The check below then still compares HEAD with it.
+    const wt = state.outputs.worktree as WorktreeContext | undefined;
+    const held = finalHeadSha(state.outputs);
+    if (isCommentJob(state.outputs) && wt && held) await deps.git.resetHard(wt.path, held);
+    await checkBeforeApprovedPush(deps, state.outputs);
+  };
+  return concludeRun(deps, state, deps.finishStages, false, precheck);
 }
 
 /**
@@ -543,7 +573,7 @@ async function endCommentRun(
     return holdComment(deps, state, { interrupted: true });
   }
   if (err instanceof RoundAbandonedError) return holdComment(deps, state);
-  const gate = gateSummary(state, err, (state.outputs.worktree as WorktreeContext | undefined)?.path);
+  const gate = gateSummary(state, err, (state.outputs.worktree as WorktreeContext | undefined)?.path, pat);
   if (gate === null) {
     return o.inRound ? holdComment(deps, state, { roundFailed: redactPat(messageOf(err), pat) }) : undefined;
   }
@@ -579,9 +609,11 @@ function wantsAutoRound(deps: FixPrDeps, state: PipelineState, cf: CommentFixOut
 /**
  * Holds a comment job on `commentFix.verdict` (null, i.e. a head the gate
  * has not passed, holds red). `roundFailed`: the round failed outside the gate;
- * it is recorded (when fix-comments did not record it) and its text is the
- * review's failure. `interrupted`: a cancelled round. Both reset the worktree
- * to the held head, so it holds exactly what the review shows.
+ * it is recorded with that error (when fix-comments did not record it). The
+ * review's failure still follows the gate (see `reviewFailure`): a round's
+ * own error lives in `rounds[].error` only. `interrupted`: a cancelled round.
+ * Both reset the worktree to the held head, so it holds exactly what the
+ * review shows.
  */
 async function holdComment(
   deps: FixPrDeps,
@@ -601,7 +633,7 @@ async function holdComment(
   if (o.roundFailed !== undefined || o.interrupted) await resetToHeld(deps, state, cf);
   delete state.terminalError;
   delete state.cancelled;
-  const failure = o.roundFailed ?? (o.interrupted && cf.verdict === null ? 'interrupted before verification' : undefined);
+  const failure = o.interrupted && cf.verdict === null ? 'interrupted before verification' : undefined;
   deps.logger.info(`fix-pr: PR ${deps.pullRequestId} held ${cf.verdict ?? 'red (not verified)'}`);
   return commentHoldOutcome(deps, state, failure);
 }

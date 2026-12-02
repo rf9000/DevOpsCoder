@@ -940,6 +940,7 @@ describe('fix-pr comment jobs', () => {
       worktreeHead?: string;
       abortFlag?: { aborted: boolean };
       calls?: string[];
+      prReadFails?: boolean;
     } = {},
   ) {
     const calls = opts.calls ?? [];
@@ -968,11 +969,15 @@ describe('fix-pr comment jobs', () => {
     const git = { removeWorktree, headSha, resetHard, diff, push, pushPlain, rangeDiff, fileDiff } as unknown as PrFixGit;
     const createPullRequestThread = mock(async (_a: { content: string }, _o?: unknown) => {});
     const replyToPullRequestThread = mock(async (_a: { threadId: number; content: string }, _o?: unknown) => {});
-    const getPullRequest = mock(async (_r: string, _id: number) => ({
+    const getPullRequest = mock(async (_r: string, _id: number) => {
+      if (opts.prReadFails) throw new Error(`ado 503 ${PAT}`);
+      return prDetails();
+    });
+    const prDetails = () => ({
       ...PR,
       status: opts.prStatus ?? PR.status,
       headCommit: opts.remoteHead ?? PR.headCommit,
-    }));
+    });
     const ado = { createPullRequestThread, replyToPullRequestThread, getPullRequest } as unknown as AdoClient;
     const deleteEnvironment = mock(async (_id: string, _o: unknown) => {});
     const unassign = mock(async (_type: string, _id: number, _file: string) => {});
@@ -1083,7 +1088,7 @@ describe('fix-pr comment jobs', () => {
     expect(r.deleteEnvironment).toHaveBeenCalledTimes(1);
   });
 
-  it('an automatic round that fails outside the gate holds red on round 1', async () => {
+  it('a failed automatic round keeps round 1\'s gate failure in the review', async () => {
     const store = newStore();
     const calls: string[] = [];
     const r = makeCommentDeps(store, {
@@ -1094,6 +1099,8 @@ describe('fix-pr comment jobs', () => {
     expect(o.status).toBe('awaiting-approval');
     expect(o.review?.verdict).toBe('red');
     expect(o.review?.rounds?.map((x) => [x.by, x.error])).toEqual([['rf', null], ['auto', 'fixer timed out']]);
+    expect(o.review?.failure).toContain(AL_LINE);
+    expect(o.review?.failure).not.toContain('fixer timed out');
     expect(o.newHead).toBe('fix0001');
     expect(r.deleteEnvironment).not.toHaveBeenCalled();
   });
@@ -1176,7 +1183,7 @@ describe('fix-pr comment jobs', () => {
         throw new NoChangesError('every chosen thread was dropped: 7: thread is closed');
       },
     };
-    const r = makeCommentDeps(store, { stages: [intakeDropped, worktree] });
+    const r = makeCommentDeps(store, { stages: [intakeDropped, worktree, fixComments(['commit'], [])] });
     const o = await fixPr(r.deps);
     expect(o).toMatchObject({ ok: true, status: 'no-changes', dropped: [{ threadId: 7, reason: 'thread is closed' }] });
     expect(r.removeWorktree).not.toHaveBeenCalled();
@@ -1349,13 +1356,75 @@ describe('fix-pr comment jobs', () => {
     });
     expect(o.status).toBe('awaiting-approval');
     expect(o.review?.verdict).toBe('red');
-    expect(o.review?.failure).toBe('stage timed out <redacted>');
+    // The review keeps saying why the head is red; the round's own error stays in rounds[].
+    expect(o.review?.failure).toContain(AL_LINE);
     expect(o.review?.rounds?.[1]).toMatchObject({ n: 2, by: 'rf', instruction: 'x', error: 'stage timed out <redacted>' });
     expect(calls).toEqual(['reset fix0001', 'fix-comments 2', 'reset fix0001']);
     expect(typeof heldSince(store)).toBe('string');
     expect(cfOf(store).pending).toBeUndefined();
     expect(r.createPullRequestThread).not.toHaveBeenCalled();
     expect(r.removeWorktree).not.toHaveBeenCalled();
+  });
+
+  it('a failed retry on a green hold keeps verdict green and failure null', async () => {
+    const store = newStore();
+    await heldJob(store, ['green']);
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls });
+    const o = await retryPrFix({
+      ...r.deps,
+      roundStages: [fixComments([new Error('stage timed out')], calls), env, gate(['green'], calls)],
+      by: 'rf',
+      instruction: null,
+    });
+    expect(o.status).toBe('awaiting-approval');
+    expect(o.review?.verdict).toBe('green');
+    expect(o.review?.failure).toBeNull();
+    expect(o.review?.rounds?.[1]?.error).toBe('stage timed out');
+  });
+
+  it('retryPrFix stays held when the PR cannot be read', async () => {
+    const store = newStore();
+    await heldJob(store, [vfe()], { rebase: true });
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls, prReadFails: true });
+    const o = await retryPrFix({
+      ...r.deps,
+      roundStages: [fixComments(['commit'], calls), env, gate(['green'], calls)],
+      by: 'rf',
+      instruction: 'again',
+    });
+    expect(o.status).toBe('awaiting-approval');
+    expect(o.review?.verdict).toBe('red');
+    expect(o.review?.failure).toContain(AL_LINE);
+    expect(o.review?.rounds?.[1]).toMatchObject({
+      n: 2, by: 'rf', instruction: 'again', commit: null, gate: null,
+      error: 'could not read PR 42: ado 503 <redacted>',
+    });
+    expect(calls).toEqual([]);
+    expect(typeof heldSince(store)).toBe('string');
+    expect(r.unassign).not.toHaveBeenCalled();
+    expect(r.deleteEnvironment).not.toHaveBeenCalled();
+    expect(r.createPullRequestThread).not.toHaveBeenCalled();
+    expect(r.removeWorktree).not.toHaveBeenCalled();
+    expect(cfOf(store).pending).toBeUndefined();
+  });
+
+  it('a retry that ends red runs no automatic round', async () => {
+    const store = newStore();
+    await heldJob(store, [vfe()], { commentFixAttempts: 1 });
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls, commentFixAttempts: 1 });
+    const o = await retryPrFix({
+      ...r.deps,
+      roundStages: [fixComments(['commit'], calls), env, gate([vfe(), 'green'], calls)],
+      by: 'rf',
+      instruction: null,
+    });
+    expect(o.status).toBe('awaiting-approval');
+    expect(o.review?.verdict).toBe('red');
+    expect(calls.filter((c) => c.startsWith('fix-comments'))).toHaveLength(1);
+    expect(calls.filter((c) => c === 'build-and-test')).toHaveLength(1);
   });
 
   it('retryPrFix ends error when the PR is no longer active', async () => {
@@ -1408,6 +1477,52 @@ describe('fix-pr comment jobs', () => {
     await expect(approvePrFix({ ...r.deps, finishStages: r.finishStages })).rejects.toThrow('PR 42: the gate is not green; not pushed');
     expect(typeof heldSince(store)).toBe('string');
     expect(r.pushPlain).not.toHaveBeenCalled();
+  });
+
+  it('approvePrFix refuses a hold whose verdict is null and leaves it held', async () => {
+    const store = newStore();
+    await heldJob(store, [vfe()]);
+    const abortFlag = { aborted: false };
+    const calls: string[] = [];
+    const cancelled = makeCommentDeps(store, { calls, abortFlag });
+    await retryPrFix({
+      ...cancelled.deps,
+      roundStages: [fixComments([() => { abortFlag.aborted = true; }], calls), env, gate(['green'], calls)],
+      by: 'rf',
+      instruction: null,
+    });
+    expect(cfOf(store).verdict).toBeNull();
+    const r = makeCommentDeps(store, { worktreeHead: 'fix0002' });
+    await expect(approvePrFix({ ...r.deps, finishStages: r.finishStages })).rejects.toThrow('PR 42: the gate is not green; not pushed');
+    expect(typeof heldSince(store)).toBe('string');
+    expect(r.pushPlain).not.toHaveBeenCalled();
+  });
+
+  it("approvePrFix resets a comment job's worktree to the held head before checking it", async () => {
+    const store = newStore();
+    await heldJob(store, ['green']);
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls });
+    const order: string[] = [];
+    r.resetHard.mockImplementation(async (_p: string, sha: string) => {
+      order.push(`reset ${sha}`);
+    });
+    r.headSha.mockImplementation(async () => {
+      order.push('head');
+      return 'fix0001';
+    });
+    const o = await approvePrFix({ ...r.deps, finishStages: r.finishStages });
+    expect(o.status).toBe('comments-fixed');
+    expect(order.slice(0, 2)).toEqual(['reset fix0001', 'head']);
+  });
+
+  it('fixPr refuses thread choices for a pipeline without fix-comments', async () => {
+    const store = newStore();
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls, stages: [cIntake, worktree, env, gate(['green'], calls)] });
+    await expect(fixPr(r.deps)).rejects.toThrow('fix-pr: thread choices were passed to a pipeline without fix-comments');
+    expect(calls).toEqual([]);
+    expect(store.load(PR_ID)).toBeFalsy();
   });
 
   it('approvePrFix on a green comment job pushes, comments and replies', async () => {

@@ -20,7 +20,8 @@ type Diff = (run: () => Promise<string>) => Promise<string>;
  * reports that as an error); a failing diff call only puts
  * `(diff unavailable: ...)` in that field. A rebase-only review carries the
  * rebase fields only; a comment job adds its own and drops the rebase fields
- * when it did not rebase. `failure` overrides the comment job's failure text.
+ * when it did not rebase. `failure` is the text for a head the gate has not
+ * judged (`commentFix.verdict` null); it never replaces a gate's own failure.
  */
 export async function buildReview(
   git: PrFixGit,
@@ -108,10 +109,14 @@ function reviewThreads(input: Partial<PrFixInput>, cf: CommentFixOutput): PrFixR
   return [...chosen, ...dropped];
 }
 
-/** Never green for a head the gate has not passed: a null verdict reads `not verified`. */
-function reviewFailure(cf: CommentFixOutput, override: string | undefined): string | null {
-  if (override !== undefined) return override;
-  if (cf.verdict === null) return 'not verified';
+/**
+ * Agrees with the verdict and says why the head is red: green → null; red →
+ * the failure of the last round the gate judged; null (head not verified) →
+ * `unverified` (e.g. `interrupted before verification`), else `not verified`.
+ * A failed, abandoned or refused round's own error stays in `rounds[].error`.
+ */
+function reviewFailure(cf: CommentFixOutput, unverified: string | undefined): string | null {
   if (cf.verdict === 'green') return null;
+  if (cf.verdict === null) return unverified ?? 'not verified';
   return [...cf.rounds].reverse().find((r) => r.gate !== null)?.gate?.failure ?? null;
 }

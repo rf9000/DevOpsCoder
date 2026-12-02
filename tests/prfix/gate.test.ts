@@ -81,6 +81,15 @@ describe('gateSummary', () => {
     expect(gateSummary(failedAt('build-and-test'), new CostExceededError(6, 5, 'build-and-test'))).toBeNull();
   });
 
+  it('redacts the PAT before the cut, so no prefix of it survives', () => {
+    const pat = 'secret-pat-0123456789';
+    const lead = 'x'.repeat(MAX_GATE_FAILURE_CHARS - 26);
+    const g = gateSummary(failedAt('build-and-test'), new Error(`${lead}${pat} and more ${'y'.repeat(100)}`), undefined, pat);
+    expect(g?.failure).not.toContain('secret-pat');
+    expect(g?.failure).toContain('<redacted>');
+    expect(g?.failure?.length).toBeLessThanOrEqual(MAX_GATE_FAILURE_CHARS);
+  });
+
   it('the failure text is capped at MAX_GATE_FAILURE_CHARS', () => {
     const g = gateSummary(failedAt('build-and-test'), new Error('x'.repeat(MAX_GATE_FAILURE_CHARS * 2)));
     expect(g?.failure?.length).toBeLessThanOrEqual(MAX_GATE_FAILURE_CHARS);
