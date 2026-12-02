@@ -113,6 +113,17 @@ function message(err: unknown): string {
 }
 
 /**
+ * The hold is a comment job `retryPrFix` accepts: a review with a verdict (only
+ * a comment job has one) and at least one chosen thread that was not dropped at
+ * intake. The same rule as `isCommentJob` (`commentFix.threads` not empty) seen
+ * from the review: a rebase hold whose every chosen thread was dropped lists
+ * them, but has no verdict and nothing to fix.
+ */
+function hasThreadsToFix(item: PendingApproval): boolean {
+  return item.review.verdict !== undefined && (item.review.threads ?? []).some((t) => t.result !== 'dropped');
+}
+
+/**
  * Runs dashboard fix-pr jobs one at a time: approve/reject decisions first,
  * then the queue head. Everything runs in one process; `inFlight` (not
  * `active.json`) is what keeps a second action from starting.
@@ -319,8 +330,8 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     const item = store.pending().find((p) => p.prId === prId);
     if (!item) return { ok: false, code: 404, error: `PR ${prId} is not awaiting approval` };
     if (kind === 'approve' && item.review.verdict === 'red') return { ok: false, code: 409, error: 'gate is red' };
-    if (kind === 'retry' && !item.review.threads?.length) {
-      return { ok: false, code: 409, error: 'nothing to fix: no threads were chosen' };
+    if (kind === 'retry' && !hasThreadsToFix(item)) {
+      return { ok: false, code: 409, error: 'nothing to fix: no chosen thread is open' };
     }
     const existing = decisions.find((d) => d.prId === prId);
     if (existing) return { ok: false, code: 409, error: `${existing.kind} already requested` };
@@ -418,8 +429,12 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     async recover() {
       const active = store.active();
       if (!active) return;
-      const held = active.kind === 'retry' ? store.pending().find((p) => p.prId === active.prId) : undefined;
-      if (held) {
+      const item = active.kind === 'retry' ? store.pending().find((p) => p.prId === active.prId) : undefined;
+      // A retry killed after its round dropped the hold marker (a terminal
+      // ending mid-cleanup) has an item that no state backs any more: it takes
+      // the normal interrupted path, item removed, so its environment and IDs
+      // are cleaned up rather than failing on the next click.
+      if (item && isHeld(active.prId)) {
         // A retry's job is still held (its item never left pending.json): keep
         // it, mark the head red since the round's result is unknown, and let
         // the admin run again. No cleanup: that would delete the held state's
@@ -438,6 +453,8 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
         return;
       }
       logger.warn(`fix-pr: PR ${active.prId} was interrupted by a restart; recording and cleaning up`);
+      // As in runDecision: the item goes before the history line.
+      if (item) store.setPending(store.pending().filter((p) => p.prId !== active.prId));
       store.appendHistory({
         at: iso(),
         prId: active.prId,

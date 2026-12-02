@@ -9,7 +9,8 @@ import { createLogger, type Logger } from '../../utils/logger.ts';
 import { loadPrFixConfig, type PrFixConfig } from '../config.ts';
 import { approvePrFix, cleanupInterruptedPrFix, fixPr, rejectPrFix, retryPrFix } from '../fix-pr.ts';
 import { createPrFixRuntime, type PrFixRuntime } from '../runtime.ts';
-import { openThreads } from '../threads.ts';
+import { openThreads, type OpenThread } from '../threads.ts';
+import { redactPat } from '../../utils/git-auth.ts';
 import { PrFixCatalog } from './catalog.ts';
 import { PrFixJobStore } from './store.ts';
 import { createPrFixWorker, type PrFixWorker } from './worker.ts';
@@ -52,6 +53,23 @@ export function wiRunningForPr(states: PipelineState[], prId: number): boolean {
       !s.terminalError &&
       !s.cancelled,
   );
+}
+
+/**
+ * The PR's open threads for the dashboard's chooser. An ADO error is rethrown
+ * with the PAT redacted: its text is the 502's body.
+ */
+export async function listOpenThreads(
+  ado: Pick<AdoClient, 'listPullRequestThreads'>,
+  repo: string,
+  prId: number,
+  pat: string,
+): Promise<OpenThread[]> {
+  try {
+    return openThreads(await ado.listPullRequestThreads(repo, prId));
+  } catch (err) {
+    throw new Error(redactPat(err instanceof Error ? err.message : String(err), pat));
+  }
 }
 
 export interface DashboardPrFixerDeps {
@@ -135,7 +153,7 @@ export function createDashboardPrFixer(deps: DashboardPrFixerDeps): DashboardPrF
         onProgress,
       });
     },
-    listThreads: async (prId) => openThreads(await deps.ado.listPullRequestThreads(repo, prId)),
+    listThreads: (prId) => listOpenThreads(deps.ado, repo, prId, prfix?.app.pat ?? deps.config.pat),
     isHeld: (prId) => {
       const state = runtime?.deps.store.load(prId);
       return typeof state?.outputs.awaitingApprovalSince === 'string';

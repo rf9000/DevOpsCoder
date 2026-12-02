@@ -600,7 +600,7 @@ describe('createPrFixWorker', () => {
       expect(h.worker.requestRetry(1, 'boss', null)).toEqual({
         ok: false,
         code: 409,
-        error: 'nothing to fix: no threads were chosen',
+        error: 'nothing to fix: no chosen thread is open',
       });
     });
 
@@ -738,6 +738,49 @@ describe('createPrFixWorker', () => {
       await h.worker.recover();
       expect(h.calls).toEqual(['cleanup 1']);
       expect(h.store.history()).toHaveLength(1);
+    });
+
+    test('recover after an interrupted retry whose state is no longer held records it, cleans up and drops the item', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('red'));
+      // Killed after the round dropped the hold marker, before it finished cleaning up.
+      h.held.delete(1);
+      h.store.setActive({ prId: 1, startedAt: '2026-11-17T09:30:00.000Z', triggeredBy: 'u', title: 'PR 1', kind: 'retry' });
+      await h.worker.recover();
+      expect(h.calls).toEqual(['cleanup 1']);
+      expect(h.store.pending()).toEqual([]);
+      expect(h.store.history()).toHaveLength(1);
+      expect(h.store.history()[0]?.outcome.error).toBe('interrupted (container restarted)');
+      expect(h.store.active()).toBeNull();
+    });
+
+    test('requestRetry answers 409 for a rebase hold whose every chosen thread was dropped', async () => {
+      const h = await harness();
+      // What buildReview emits for it: the dropped threads, no verdict.
+      const allDropped = {
+        newHead: 'new',
+        costUsd: 2,
+        threads: [{ threadId: 5, result: 'dropped', text: 'thread is closed' }],
+      } as unknown as PrFixReview;
+      hold(h, 1, allDropped);
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({
+        ok: false,
+        code: 409,
+        error: 'nothing to fix: no chosen thread is open',
+      });
+      expect(h.calls).toEqual([]);
+    });
+
+    test('requestRetry accepts a comment hold with one open thread beside a dropped one', async () => {
+      const h = await harness();
+      const mixed = {
+        newHead: 'new',
+        costUsd: 2,
+        verdict: 'red',
+        threads: [{ threadId: 5, result: 'dropped', text: 'closed' }, { threadId: 6, result: 'fixed', text: 'ok' }],
+      } as unknown as PrFixReview;
+      hold(h, 1, mixed);
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({ ok: true });
     });
 
     test('threads answers 404 for a PR outside the catalog', async () => {

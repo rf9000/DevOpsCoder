@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { resolvePrFixer, wiRunningForPr } from '../../../src/prfix/dashboard/setup.ts';
+import { listOpenThreads, resolvePrFixer, wiRunningForPr } from '../../../src/prfix/dashboard/setup.ts';
+import type { AdoClient } from '../../../src/sdk/azure-devops-client.ts';
 import type { PrFixConfig } from '../../../src/prfix/config.ts';
 import type { PipelineState } from '../../../src/types/index.ts';
 
@@ -54,5 +55,35 @@ describe('wiRunningForPr', () => {
     expect(wiRunningForPr([wi(7, { currentStage: null })], 7)).toBe(false);
     expect(wiRunningForPr([wi(7, { cancelled: true })], 7)).toBe(false);
     expect(wiRunningForPr([wi(7, { terminalError: { stage: 'x', message: 'y', at: '' } as PipelineState['terminalError'] })], 7)).toBe(false);
+  });
+});
+
+describe('listOpenThreads', () => {
+  const PAT = 'secret-pat-0123456789';
+
+  test('an ADO error reaches the 502 with the PAT redacted', async () => {
+    const ado = {
+      listPullRequestThreads: async () => {
+        throw new Error(`GET https://x/threads failed: Authorization: ${PAT}`);
+      },
+    } as unknown as Pick<AdoClient, 'listPullRequestThreads'>;
+    const err: unknown = await listOpenThreads(ado, 'repo', 1, PAT).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain(PAT);
+    expect((err as Error).message).toContain('<redacted>');
+  });
+
+  test('returns the open threads', async () => {
+    const ado = {
+      listPullRequestThreads: async () => [
+        {
+          id: 5, status: 'active', isDeleted: false, filePath: null, line: null,
+          comments: [{ id: 1, author: 'A', content: 'x', publishedAt: 't', isText: true, isDeleted: false }],
+        },
+        { id: 6, status: 'closed', isDeleted: false, filePath: null, line: null, comments: [] },
+      ],
+    } as unknown as Pick<AdoClient, 'listPullRequestThreads'>;
+    const threads = await listOpenThreads(ado, 'repo', 1, PAT);
+    expect(threads.map((t) => t.threadId)).toEqual([5]);
   });
 });

@@ -169,6 +169,8 @@ Settings:
 | `FIX_COMMENTS_MAX_TURNS` | `CODER_MAX_TURNS` | Turn limit of one `fix-comments` call |
 | `CLAUDE_MODEL_FIX_COMMENTS` | `CLAUDE_MODEL` | `fix-comments` model |
 | `CLAUDE_EFFORT_FIX_COMMENTS` | `CLAUDE_EFFORT` | `fix-comments` effort |
+| `STAGE_TIMEOUT_MS_FIX_COMMENTS` | 1800000 | Timeout of one `fix-comments` stage run |
+| `STAGE_TIMEOUT_MS_REPLY_THREADS` | 120000 | Timeout of the `reply-threads` stage after an approved push |
 
 It also needs `BOT_GIT_NAME` / `BOT_GIT_EMAIL` (the committer of the rebased commits) and the variables the main pipeline needs. `MAX_COST_USD_PER_WI` caps the run's spend.
 
