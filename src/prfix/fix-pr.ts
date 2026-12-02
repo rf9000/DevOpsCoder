@@ -153,8 +153,10 @@ export async function fixPr(deps: FixPrDeps): Promise<PrFixOutcome> {
 }
 
 /**
- * "Fix and run again" on a held comment job: one fixer call (or, after an
- * environment fault with no instruction, none) and one gate run, then held
+ * "Fix and run again" on a held comment job: one fixer call (or none, when
+ * there is no instruction and either the last gate failed on an environment
+ * fault or the head carries a fix commit that has not been through the gate:
+ * a gate-only round) and one gate run, then held
  * again. Refused, with the job still held, when the banked cost is over the
  * cap. A PR that moved or is no longer active ends the job; anything else
  * (an abandoned round, a failed or cancelled round) leaves it held on its

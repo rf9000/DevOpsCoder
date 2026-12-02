@@ -34,6 +34,24 @@ export class PipelineStateStore {
     }
   }
 
+  /**
+   * Like `load`, but only a missing file is `null`: a file that cannot be read
+   * or is not a state throws, for a caller to whom "no state" and "could not
+   * tell" mean different things.
+   */
+  loadOrThrow(workItemId: number): PipelineState | null {
+    const path = this.filePath(workItemId);
+    if (!existsSync(path)) return null;
+    let parsed: Partial<PipelineState>;
+    try {
+      parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<PipelineState>;
+    } catch (err) {
+      throw new Error(`cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (typeof parsed?.workItemId !== 'number') throw new Error(`${path} is not a pipeline state`);
+    return parsed as PipelineState;
+  }
+
   save(state: PipelineState): void {
     mkdirSync(this.dir, { recursive: true });
     state.updatedAt = new Date().toISOString();

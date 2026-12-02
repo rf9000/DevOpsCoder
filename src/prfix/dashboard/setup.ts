@@ -154,8 +154,11 @@ export function createDashboardPrFixer(deps: DashboardPrFixerDeps): DashboardPrF
       });
     },
     listThreads: (prId) => listOpenThreads(deps.ado, repo, prId, prfix?.app.pat ?? deps.config.pat),
+    // Throws when it cannot tell (no runtime to read with, or a state file it
+    // cannot read): the worker keeps the job then, rather than dropping a hold.
     isHeld: (prId) => {
-      const state = runtime?.deps.store.load(prId);
+      if (!runtime) throw new Error(`no fix-pr runtime: ${unavailableReason ?? 'PR fixer not configured'}`);
+      const state = runtime.deps.store.loadOrThrow(prId);
       return typeof state?.outputs.awaitingApprovalSince === 'string';
     },
     approve: (pullRequestId) => {

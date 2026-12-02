@@ -24,7 +24,11 @@ export interface PrFixWorkerDeps {
   retry: (prId: number, by: string, instruction: string | null, onProgress: ProgressFn) => Promise<PrFixOutcome>;
   /** The PR's open comment threads, for the dashboard's chooser. */
   listThreads: (prId: number) => Promise<OpenThread[]>;
-  /** True while the PR's saved fix-pr state is still held for approval. */
+  /**
+   * True while the PR's saved fix-pr state is still held for approval, false
+   * when it is not (or there is no state). Throws when it cannot tell (the
+   * state file cannot be read): the worker then keeps the job as if held.
+   */
   isHeld: (prId: number) => boolean;
   approve: (prId: number) => Promise<PrFixOutcome>;
   reject: (prId: number) => Promise<PrFixOutcome>;
@@ -231,7 +235,7 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
       // An approve or retry that throws without consuming the hold (the gate
       // is not green, the PR moved on) must not orphan the held state: keep
       // the item so the admin can still act on it.
-      if (decision.kind !== 'reject' && isHeld(decision.prId)) {
+      if (decision.kind !== 'reject' && heldState(decision.prId) !== false) {
         logger.warn(`fix-pr: PR ${decision.prId} ${decision.kind} failed but the job is still held: ${message(err)}`);
         if (!retry) store.setPending([...store.pending(), item]);
         return;
@@ -271,12 +275,18 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     logger.info(`fix-pr: PR ${decision.prId} ${decision.kind} ended ${outcome.status}`);
   }
 
-  function isHeld(prId: number): boolean {
+  /**
+   * `deps.isHeld`, with `null` for "could not tell". A caller treats `null`
+   * as held: dropping a held job's item orphans its state, environment and
+   * reserved IDs, while keeping an item that is not held costs one click that
+   * fails and can be rejected.
+   */
+  function heldState(prId: number): boolean | null {
     try {
       return deps.isHeld(prId);
     } catch (err) {
-      logger.error(`fix-pr: could not read the held state of PR ${prId}`, err);
-      return false;
+      logger.warn(`fix-pr: could not tell whether PR ${prId} is still held; keeping it: ${message(err)}`);
+      return null;
     }
   }
 
@@ -434,7 +444,9 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
       // ending mid-cleanup) has an item that no state backs any more: it takes
       // the normal interrupted path, item removed, so its environment and IDs
       // are cleaned up rather than failing on the next click.
-      if (item && isHeld(active.prId)) {
+      // A state that cannot be read is kept the same way: the read error says
+      // nothing about the hold, and the interrupted path would delete it.
+      if (item && heldState(active.prId) !== false) {
         // A retry's job is still held (its item never left pending.json): keep
         // it, mark the head red since the round's result is unknown, and let
         // the admin run again. No cleanup: that would delete the held state's

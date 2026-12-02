@@ -754,6 +754,40 @@ describe('createPrFixWorker', () => {
       expect(h.store.active()).toBeNull();
     });
 
+    test('recover after an interrupted retry whose state cannot be read keeps the item red and cleans nothing', async () => {
+      const h = await harness({
+        isHeld: () => {
+          throw new Error('EACCES: state file unreadable');
+        },
+      });
+      hold(h, 1, commentReview('green'));
+      h.store.setActive({ prId: 1, startedAt: '2026-11-17T09:30:00.000Z', triggeredBy: 'u', title: 'PR 1', kind: 'retry' });
+      await h.worker.recover();
+      expect(h.calls).toEqual([]);
+      expect(h.store.history()).toEqual([]);
+      expect(h.store.active()).toBeNull();
+      const [item] = h.store.pending();
+      expect(item?.review.verdict).toBe('red');
+      expect(item?.review.failure).toBe('interrupted (container restarted); run again');
+      expect(h.warns.some((w) => w.includes('could not tell') && w.includes('EACCES'))).toBe(true);
+    });
+
+    test('an approve that throws when the held state cannot be read keeps the pending item', async () => {
+      const h = await harness({
+        approve: async () => {
+          throw new Error('boom');
+        },
+        isHeld: () => {
+          throw new Error('EACCES');
+        },
+      });
+      hold(h, 1, commentReview('green'));
+      h.worker.requestApprove(1, 'boss');
+      await settle(h);
+      expect(h.store.pending().map((p) => p.prId)).toEqual([1]);
+      expect(h.store.history()).toEqual([]);
+    });
+
     test('requestRetry answers 409 for a rebase hold whose every chosen thread was dropped', async () => {
       const h = await harness();
       // What buildReview emits for it: the dropped threads, no verdict.

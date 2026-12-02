@@ -61,6 +61,18 @@ describe('PipelineStateStore', () => {
     expect(store.load(101)).toBeNull();
   });
 
+  it('loadOrThrow: null for no file, the state for a good one, a throw for one it cannot read', () => {
+    const dir = makeTmpDir();
+    const store = new PipelineStateStore(dir);
+    expect(store.loadOrThrow(999)).toBeNull();
+    store.save(makeState(101));
+    expect(store.loadOrThrow(101)?.workItemId).toBe(101);
+    writeFileSync(join(dir, '102.json'), '{{not json}}', 'utf-8');
+    expect(() => store.loadOrThrow(102)).toThrow('102.json');
+    writeFileSync(join(dir, '103.json'), JSON.stringify({ slug: 'no-id' }), 'utf-8');
+    expect(() => store.loadOrThrow(103)).toThrow('103.json');
+  });
+
   it('load returns null when the file is missing the workItemId field', () => {
     const dir = makeTmpDir();
     const store = new PipelineStateStore(dir);
