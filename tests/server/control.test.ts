@@ -4,6 +4,7 @@ import { DemoPortalAuth, type DemoPortalSession, type SignInStatus } from '../..
 import type { ProcessResult, RunProcess } from '../../src/services/process-runner.ts';
 import type { PrFixStatusView, PrFixWorker, WorkerResult } from '../../src/prfix/dashboard/worker.ts';
 import type { HistoryLine } from '../../src/prfix/dashboard/store.ts';
+import type { OpenThread } from '../../src/prfix/threads.ts';
 
 const SIGNIN: SignInStatus = { needed: true, reason: 'no session', checkedAt: null, login: null };
 
@@ -84,10 +85,10 @@ describe('control handler', () => {
     expect(res.status).toBe(404);
   });
 
-  test('body over 4 KB is 413', async () => {
+  test('body over 64 KB is 413', async () => {
     const server = startControlServer(0, createControlHandler({}), '127.0.0.1');
     try {
-      const res = await fetch(`http://127.0.0.1:${server.port}/signin`, { method: 'POST', body: 'x'.repeat(5000) });
+      const res = await fetch(`http://127.0.0.1:${server.port}/signin`, { method: 'POST', body: 'x'.repeat(70 * 1024) });
       expect(res.status).toBe(413);
     } finally {
       server.stop();
@@ -255,9 +256,123 @@ describe('control handler: PR fixer', () => {
     expect(await res.json()).toEqual({ jobs: history });
   });
 
+  test('GET /threads/<repo>/<id> returns the worker threads; 400 other repo; worker errors pass through', async () => {
+    const { worker } = fakeWorker();
+    const threads = [{ threadId: 3, text: '<b>hi</b>' }] as unknown as OpenThread[];
+    worker.threads = async () => ({ ok: true, threads });
+    const handler = createControlHandler({ prFix: worker });
+    const res = await handler(get('/threads/Banking/12'));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ threads });
+    expect((await handler(get('/threads/Other/12'))).status).toBe(400);
+
+    worker.threads = async () => ({ ok: false, code: 502, error: 'ado down' });
+    const bad = await handler(get('/threads/Banking/12'));
+    expect(bad.status).toBe(502);
+    expect(await bad.json()).toEqual({ error: 'ado down' });
+    worker.threads = async () => ({ ok: false, code: 404, error: 'PR 12 is not an active PR' });
+    expect((await handler(get('/threads/Banking/12'))).status).toBe(404);
+  });
+
+  test('queue passes threads (trimmed, blanks omitted) and rebase to the worker', async () => {
+    const { worker } = fakeWorker();
+    const enqueue = mock(worker.enqueue);
+    worker.enqueue = enqueue;
+    const res = await createControlHandler({ prFix: worker })(
+      send('POST', '/queue', {
+        repo: 'Banking',
+        prId: 9,
+        threads: [{ threadId: 1, instruction: '  do it  ' }, { threadId: 2, instruction: '   ' }, { threadId: 3 }],
+        rebase: false,
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(enqueue.mock.calls[0]).toEqual([
+      9,
+      'unknown',
+      { threads: [{ threadId: 1, instruction: 'do it' }, { threadId: 2 }, { threadId: 3 }], rebase: false },
+    ]);
+  });
+
+  test('queue with an empty threads array is a plain enqueue', async () => {
+    const { worker, calls } = fakeWorker();
+    await createControlHandler({ prFix: worker })(send('POST', '/queue', { repo: 'Banking', prId: 9, threads: [] }));
+    expect(calls).toEqual(['enqueue 9 unknown']);
+  });
+
+  test('queue answers 400 naming the limit for bad thread choices; worker not called', async () => {
+    const { worker, calls } = fakeWorker();
+    const handler = createControlHandler({ prFix: worker });
+    const cases: Array<[unknown[], string]> = [
+      [[{ threadId: 7 }, { threadId: 7 }], 'threadId 7 is listed twice'],
+      [Array.from({ length: 51 }, (_, i) => ({ threadId: i + 1 })), 'at most 50 threads'],
+      [[{ threadId: 1, instruction: 'x'.repeat(2001) }], 'instruction is longer than 2000 characters'],
+      [[{ threadId: 0 }], 'threadId must be a positive integer'],
+    ];
+    for (const [threads, message] of cases) {
+      const res = await handler(send('POST', '/queue', { repo: 'Banking', prId: 1, threads }));
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain(message);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('retry answers 202 with the trimmed instruction, null when blank; surfaces 409', async () => {
+    const { worker } = fakeWorker();
+    const requestRetry = mock((_p: number, _u: string, _i: string | null): WorkerResult => ({ ok: true }));
+    worker.requestRetry = requestRetry;
+    const handler = createControlHandler({ prFix: worker });
+    const a = await handler(send('POST', '/retry', { repo: 'Banking', prId: 4, instruction: '  again  ' }, { 'X-Remote-User': 'rf' }));
+    expect(a.status).toBe(202);
+    expect(await a.json()).toEqual({ ok: true });
+    await handler(send('POST', '/retry', { repo: 'Banking', prId: 4, instruction: '   ' }));
+    await handler(send('POST', '/retry', { repo: 'Banking', prId: 4 }));
+    expect(requestRetry.mock.calls.map((c) => [c[0], c[1], c[2]])).toEqual([
+      [4, 'rf', 'again'],
+      [4, 'unknown', null],
+      [4, 'unknown', null],
+    ]);
+    const long = await handler(send('POST', '/retry', { repo: 'Banking', prId: 4, instruction: 'x'.repeat(2001) }));
+    expect(long.status).toBe(400);
+    expect(requestRetry).toHaveBeenCalledTimes(3);
+
+    worker.requestRetry = () => ({ ok: false, code: 409, error: 'already running' });
+    const busy = await handler(send('POST', '/retry', { repo: 'Banking', prId: 4 }));
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ error: 'already running' });
+    expect((await handler(send('POST', '/retry', { repo: 'Other', prId: 4 }))).status).toBe(400);
+  });
+
+  test('approve answers 409 for a red hold', async () => {
+    const { worker } = fakeWorker({ approve: { ok: false, code: 409, error: 'gate is red' } });
+    const res = await createControlHandler({ prFix: worker })(send('POST', '/approve', { repo: 'Banking', prId: 5 }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'gate is red' });
+  });
+
+  test('a 40 KB queue body is accepted and a 70 KB one is refused', async () => {
+    const { worker, calls } = fakeWorker();
+    const server = startControlServer(0, createControlHandler({ prFix: worker }), '127.0.0.1');
+    const post = (pad: number) =>
+      fetch(`http://127.0.0.1:${server.port}/queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: 'Banking', prId: 1, pad: 'x'.repeat(pad) }),
+      });
+    try {
+      expect((await post(40 * 1024)).status).toBe(200);
+      expect((await post(70 * 1024)).status).toBe(413);
+      expect(calls).toEqual(['enqueue 1 unknown']);
+    } finally {
+      server.stop();
+    }
+  });
+
   test('routes are 404 without a worker', async () => {
     const handler = createControlHandler({});
     const requests = [
+      send('POST', '/retry', { repo: 'Banking', prId: 1 }),
+      get('/threads/Banking/1'),
       send('POST', '/queue', { repo: 'Banking', prId: 1 }),
       send('DELETE', '/queue/Banking/1'),
       send('POST', '/approve', { repo: 'Banking', prId: 1 }),
@@ -271,21 +386,6 @@ describe('control handler: PR fixer', () => {
     }
   });
 
-  test('body over 4 KB is rejected on /queue', async () => {
-    const { worker, calls } = fakeWorker();
-    const server = startControlServer(0, createControlHandler({ prFix: worker }), '127.0.0.1');
-    try {
-      const res = await fetch(`http://127.0.0.1:${server.port}/queue`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repo: 'Banking', prId: 1, pad: 'x'.repeat(5000) }),
-      });
-      expect(res.status).toBe(413);
-      expect(calls).toEqual([]);
-    } finally {
-      server.stop();
-    }
-  });
 });
 
 describe('withControlServer', () => {
