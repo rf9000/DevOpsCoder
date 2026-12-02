@@ -58,7 +58,7 @@ export interface PrFixGit {
   push(a: { path: string; sourceRefName: string; expectedRemoteSha: string }): Promise<void>;
   /** `git merge-base HEAD <targetSha>`. */
   mergeBase(path: string, targetSha: string): Promise<string>;
-  /** `git add -A`, then commit with the bot identity as author AND committer, running no hooks (`--no-verify`, `core.hooksPath` at the null device). Null (and no commit) when nothing is staged. */
+  /** `git add -A`, then commit with the bot identity as author AND committer, running no hooks (`--no-verify`; every PrFixGit call also sets `core.hooksPath` to the null device). Null (and no commit) when nothing is staged. */
   commitAll(path: string, message: string): Promise<string | null>;
   /** `git reset --hard <sha>` then `git clean -fd`. Excluded (overlay) files survive: no `-x`. */
   resetHard(path: string, sha: string): Promise<void>;
@@ -117,7 +117,13 @@ export function createPrFixGit(deps: { config: AppConfig; logger?: Logger; gitLo
     const describe = redactPat(`git ${args.join(' ')}`, pat);
     let proc: ReturnType<typeof Bun.spawn>;
     try {
-      proc = Bun.spawn(['git', ...args], {
+      // No hooks, on every call: the fix-comments agent can write any worktree
+      // file, and a repo whose `core.hooksPath` is relative (`.githooks`) would
+      // run hook files it wrote, with the PAT in the environment. Hooks fire on
+      // far more than commit: add/status (post-index-change), reset and every
+      // ref update (reference-transaction), push (pre-push), rebase and
+      // checkout. First on the line, so it precedes every subcommand.
+      proc = Bun.spawn(['git', '-c', `core.hooksPath=${devNull}`, ...args], {
         cwd,
         stdout: 'pipe',
         stderr: 'pipe',
@@ -369,20 +375,15 @@ export function createPrFixGit(deps: { config: AppConfig; logger?: Logger; gitLo
 
     async commitAll(path, message) {
       const identity = botIdentity();
-      // `add` runs no hook; a clean/smudge filter needs config the fixer cannot write.
+      // Hooks are off for every call (spawnGit). A clean/smudge filter needs
+      // config the fixer cannot write; a globally configured one (LFS) is the operator's.
       await runGit(['add', '-A'], path);
       const { exitCode } = await runGit(['diff', '--cached', '--quiet'], path, { allowExit: [1] });
       if (exitCode === 0) return null;
       const author = `${deps.config.botGitName} <${deps.config.botGitEmail}>`;
-      // No hooks: this commits what the fix-comments agent wrote, and a repo
-      // whose `core.hooksPath` is relative (`.githooks`) would run hook files
-      // that agent just wrote, with the PAT in the environment. `--no-verify`
-      // skips only pre-commit and commit-msg; pointing `core.hooksPath` at the
-      // null device covers the rest (prepare-commit-msg, post-commit, ...).
-      await runGit(
-        [...identity, '-c', `core.hooksPath=${devNull}`, 'commit', '--no-verify', `--author=${author}`, '-m', message],
-        path,
-      );
+      // `--no-verify` as well as the hooksPath override spawnGit applies, so the
+      // commit stays hook-free even if that override is ever narrowed.
+      await runGit([...identity, 'commit', '--no-verify', `--author=${author}`, '-m', message], path);
       return (await runGit(['rev-parse', 'HEAD'], path)).stdout.trim();
     },
 

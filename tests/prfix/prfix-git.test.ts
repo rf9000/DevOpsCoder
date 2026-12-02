@@ -582,33 +582,93 @@ describe('commitAll', () => {
     expect(commit).toBeDefined();
     const at = commit!.indexOf('commit');
     expect(commit!.slice(at)).toContain('--no-verify');
-    const before = commit!.slice(0, at);
-    const i = before.indexOf(`core.hooksPath=${devNull}`);
-    expect(i).toBeGreaterThan(0);
-    expect(before[i - 1]).toBe('-c');
+    expect(commit!.slice(0, 3)).toEqual(['git', '-c', `core.hooksPath=${devNull}`]);
   });
 
-  it('commitAll runs no hook from a relative core.hooksPath the worktree can write', async () => {
+  it('no PrFixGit git call runs a hook from a relative core.hooksPath the worktree can write', async () => {
+    await advanceMain('Main.al', 'm\n');
     const g = git();
     const wt = await g.createWorktree(args());
     // The repo's own config names a relative hooks dir; the fixer writes hooks into it.
     await runGit(['config', 'core.hooksPath', '.githooks'], targetRepoPath);
     mkdirSync(join(wt.path, '.githooks'), { recursive: true });
-    const hooks = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'];
+    // Markers go outside the worktree, so `clean -fd` cannot erase the evidence.
+    const markers = join(root, 'hook-markers');
+    mkdirSync(markers, { recursive: true });
+    const markerDir = markers.replace(/\\/g, '/');
+    const hooks = [
+      'pre-commit',
+      'prepare-commit-msg',
+      'commit-msg',
+      'post-commit',
+      'post-index-change',
+      'reference-transaction',
+      'pre-push',
+      'pre-rebase',
+      'post-rewrite',
+      'post-checkout',
+    ];
     for (const h of hooks) {
-      writeFileSync(join(wt.path, '.githooks', h), `#!/bin/sh\necho ran > "hook-ran-${h}"\nexit 0\n`, 'utf-8');
+      writeFileSync(join(wt.path, '.githooks', h), `#!/bin/sh\necho ran > "${markerDir}/${h}"\nexit 0\n`, 'utf-8');
       chmodSync(join(wt.path, '.githooks', h), 0o755);
     }
+    const ran = () => hooks.filter((h) => existsSync(join(markers, h)));
+
     writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    expect((await g.dirtyPaths(wt.path)).length).toBeGreaterThan(0);
+    // The commit carries .githooks, so the hooks survive the rebase and the reset below.
     expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
-    for (const h of hooks) expect(existsSync(join(wt.path, `hook-ran-${h}`))).toBe(false);
+    await g.pushPlain({ path: wt.path, sourceRefName: 'refs/heads/feat/x', expectedRemoteSha: head });
+    expect((await g.startRebase(wt.path, wt.targetSha)).kind).toBe('done');
+    writeFileSync(join(wt.path, 'Stray.al'), 'stray\n', 'utf-8');
+    await g.resetHard(wt.path, (await runGit(['rev-parse', 'HEAD'], wt.path)).trim());
+    expect(await g.dirtyPaths(wt.path)).toEqual([]);
+    expect(existsSync(join(wt.path, '.githooks', 'post-index-change'))).toBe(true);
+    expect(ran()).toEqual([]);
 
     // Control: a plain commit in the same worktree does run them.
     writeFileSync(join(wt.path, 'Feature.al'), 'edited again\n', 'utf-8');
     await runGit(['add', 'Feature.al'], wt.path);
     await runGit(['commit', '-m', 'control'], wt.path);
-    expect(existsSync(join(wt.path, 'hook-ran-post-commit'))).toBe(true);
-  });
+    expect(ran()).toContain('post-commit');
+    expect(ran()).toContain('reference-transaction');
+  }, 120000);
+});
+
+describe('hooks disabled on every git call', () => {
+  it('every git process PrFixGit spawns starts with -c core.hooksPath=<null device>', async () => {
+    await advanceMain('Main.al', 'm\n');
+    const g = git();
+    const realSpawn = Bun.spawn;
+    const argvs: string[][] = [];
+    const spy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts: unknown) => {
+      argvs.push([...cmd]);
+      return (realSpawn as (c: string[], o: unknown) => unknown)(cmd, opts);
+    }) as unknown as typeof Bun.spawn);
+    try {
+      const wt = await g.createWorktree(args());
+      writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+      await g.dirtyPaths(wt.path);
+      expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
+      await g.pushPlain({ path: wt.path, sourceRefName: 'refs/heads/feat/x', expectedRemoteSha: head });
+      expect((await g.startRebase(wt.path, wt.targetSha)).kind).toBe('done');
+      await g.resetHard(wt.path, head);
+    } finally {
+      spy.mockRestore();
+    }
+    const gitCalls = argvs.filter((a) => a[0] === 'git');
+    expect(gitCalls.length).toBe(argvs.length);
+    for (const a of gitCalls) expect(a.slice(0, 3)).toEqual(['git', '-c', `core.hooksPath=${devNull}`]);
+    // The call kinds that can run a hook are all among them.
+    const has = (sub: string) => gitCalls.some((a) => a.includes(sub));
+    for (const sub of ['status', 'add', 'commit', 'push', 'rebase', 'reset', 'clean', 'worktree', 'fetch']) {
+      expect(has(sub)).toBe(true);
+    }
+    // The commit still also says --no-verify, after the subcommand.
+    const commit = gitCalls.find((a) => a.includes('commit'))!;
+    expect(commit.slice(commit.indexOf('commit'))).toContain('--no-verify');
+    expect(commit.filter((a) => a.startsWith('core.hooksPath='))).toHaveLength(1);
+  }, 120000);
 });
 
 describe('resetHard', () => {
