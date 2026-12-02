@@ -189,14 +189,28 @@ export async function retryPrFix(
   clearRunMarks(state);
   state.currentStage = 'fix-comments';
   deps.store.save(state);
-  const precheck = async (): Promise<void> => {
-    checkBeforeRound(deps, cf, pr);
-    // env-provision may recreate the environment a green hold deleted, and a
-    // later green hold must be able to delete it again. Only past the check:
-    // a refused round must not try to delete an environment that is gone.
-    delete state.outputs[ENV_DELETED_KEY];
+  const precheck = async (): Promise<void> => checkBeforeRound(deps, cf, pr);
+  return concludeRun(deps, state, deps.roundStages.map(clearingEnvDeleted), true, precheck, true);
+}
+
+/**
+ * env-provision may recreate the environment a green hold deleted, and a later
+ * green hold must be able to delete it again, so the marker goes as
+ * env-provision starts. Only then: a round that never reaches it (refused,
+ * abandoned, failed in the fixer) leaves the environment deleted, and the next
+ * hold must not delete it a second time.
+ */
+function clearingEnvDeleted(stage: Stage): Stage {
+  if (stage.name !== 'env-provision') return stage;
+  return {
+    name: stage.name,
+    ...(stage.costFree !== undefined ? { costFree: stage.costFree } : {}),
+    canRun: (state) => stage.canRun(state),
+    execute: (state, ctx) => {
+      delete state.outputs[ENV_DELETED_KEY];
+      return stage.execute(state, ctx);
+    },
   };
-  return concludeRun(deps, state, deps.roundStages, true, precheck, true);
 }
 
 /** Records a round that ran nothing, with `error`, and returns the job held as it was. */
@@ -380,7 +394,7 @@ function buildOutcome(
     renumbered: renumber?.renumbered ?? [],
     costUsd: (outputs.cost as PipelineCostInfo | undefined)?.total ?? 0,
     error,
-    ...(cf ? { threads: cf.results, dropped: cf.dropped } : {}),
+    ...(cf ? { threads: cf.results, dropped: cf.dropped, rounds: cf.rounds } : {}),
   };
 }
 

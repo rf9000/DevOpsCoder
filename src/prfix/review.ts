@@ -44,7 +44,12 @@ export async function buildReview(
       return `(diff unavailable: ${redactPat(err instanceof Error ? err.message : String(err), pat)})`;
     }
   };
-  const verification = outputs.verification as VerificationOutput | undefined;
+  // `outputs.verification` is the last build-and-test that ran. In a comment
+  // job a later round can fail before it (env-provision) and leave it standing,
+  // so it speaks for the held head only when the verdict is green.
+  const verification = commentJob && cf?.verdict !== 'green'
+    ? undefined
+    : (outputs.verification as VerificationOutput | undefined);
   const review: PrFixReview = {
     ...(rebase ? await rebaseReview(git, outputs, wt, rebase, newHead, diff) : {}),
     targetRefName: input.pr.targetRefName,

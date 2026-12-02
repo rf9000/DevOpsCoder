@@ -202,7 +202,7 @@ export interface PrFixReview {
   /** Each conflict with every conflicted file's diff against the PR's version (`preRebaseSha`). */
   conflicts?: (ConflictResolution & { diffs: { path: string; diff: string }[] })[];
   renumbered?: RenumberedObject[];
-  /** Null when the run had no verification (SKIP_BUILD_TEST). */
+  /** Null when the run had no verification (SKIP_BUILD_TEST), and for a comment job whose verdict is not green. */
   tests: { passed: boolean; codeunits: number } | null;
   /** `git range-diff <target> <preRebaseSha> <newHead>`, capped. */
   rangeDiff?: string;
@@ -236,6 +236,8 @@ export interface PrFixOutcome {
   threads?: ThreadResult[];
   /** Comment job: chosen threads that were no longer open at intake. */
   dropped?: DroppedThread[];
+  /** Comment job: every round, with its gate, so an ended job's history line keeps them. */
+  rounds?: FixRound[];
 }
 
 /** The PR branch already contains its target; nothing to rebase. */

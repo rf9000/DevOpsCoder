@@ -1300,8 +1300,79 @@ describe('fix-pr comment jobs', () => {
     expect(o.review?.verdict).toBe('green');
     expect(o.review?.rounds?.[1]?.error).toBe('round 2 changed nothing');
     expect(calls).not.toContain('build-and-test');
-    expect(r.deleteEnvironment).toHaveBeenCalledTimes(1);
+    // The round never reached env-provision: the hold's environment is still
+    // deleted, its marker stays, and nothing deletes it a second time.
+    expect(r.deleteEnvironment).not.toHaveBeenCalled();
+    expect(typeof store.load(PR_ID)?.outputs.environmentDeletedAt).toBe('string');
     expect(store.load(PR_ID)?.terminalError).toBeUndefined();
+  });
+
+  it('a retry round that reaches env-provision clears the marker, so its green hold deletes the new environment', async () => {
+    const store = newStore();
+    await heldJob(store, ['green']);
+    const calls: string[] = [];
+    const seen: unknown[] = [];
+    const envSpy = stage('env-provision', (o) => {
+      seen.push(o.environmentDeletedAt);
+      o.environment = ENV;
+    });
+    const r = makeCommentDeps(store, { calls, worktreeHead: 'fix0002' });
+    const o = await retryPrFix({
+      ...r.deps,
+      roundStages: [fixComments(['commit'], calls), envSpy, gate(['green'], calls)],
+      by: 'rf',
+      instruction: 'more',
+    });
+    expect(o.review?.verdict).toBe('green');
+    expect(seen).toEqual([undefined]);
+    expect(r.deleteEnvironment).toHaveBeenCalledTimes(1);
+  });
+
+  it('a comment job held red after an env-provision failure reports no test result', async () => {
+    const store = newStore();
+    await heldJob(store, ['green']);
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls, worktreeHead: 'fix0002' });
+    const o = await retryPrFix({
+      ...r.deps,
+      roundStages: [fixComments(['commit'], calls), throwing('env-provision', new Error('env create failed')), gate(['green'], calls)],
+      by: 'rf',
+      instruction: 'more',
+    });
+    expect(o.review?.verdict).toBe('red');
+    // outputs.verification is still the green run's; it says nothing about this head.
+    expect(o.review?.tests).toBeNull();
+  });
+
+  it('a green comment hold reports its test result', async () => {
+    const r = await heldJob(newStore(), ['green']);
+    expect(r.o.review?.tests).toEqual({ passed: true, codeunits: 1 });
+  });
+
+  it('the outcome of an approved and of a rejected comment job carries its rounds', async () => {
+    const approvedStore = newStore();
+    await heldJob(approvedStore, ['green']);
+    const a = makeCommentDeps(approvedStore);
+    const approved = await approvePrFix({ ...a.deps, finishStages: a.finishStages });
+    expect(approved.status).toBe('comments-fixed');
+    expect(approved.rounds?.map((x) => [x.n, x.by, x.commit])).toEqual([[1, 'rf', 'fix0001']]);
+    expect(approved.rounds?.[0]?.gate?.verdict).toBe('green');
+
+    const rejectedStore = newStore();
+    await heldJob(rejectedStore, [vfe()]);
+    const rj = makeCommentDeps(rejectedStore);
+    const rejected = await rejectPrFix(rj.deps);
+    expect(rejected.status).toBe('rejected');
+    expect(rejected.rounds).toHaveLength(1);
+    expect(rejected.rounds?.[0]?.gate?.verdict).toBe('red');
+  });
+
+  it('a rebase-only outcome has no rounds', async () => {
+    const calls: string[] = [];
+    const r = makeCommentDeps(newStore(), { calls, threads: false, holdBeforePush: false, stages: [cIntake, worktree, rebase, env, gate(['green'], calls), push] });
+    const o = await fixPr(r.deps);
+    expect(o.status).toBe('rebased');
+    expect(o.rounds).toBeUndefined();
   });
 
   it('retryPrFix over the cost cap records a refused round and runs nothing', async () => {
