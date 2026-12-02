@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout, spyOn } from 'bun:test';
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -621,6 +621,29 @@ describe('pushPlain', () => {
     expect((err as HeadMovedError).actual).toBe(moved);
     // A forcing push would have overwritten the remote.
     expect(await originSha('feat/x')).toBe(moved);
+  });
+
+  it('pushPlain hands git no force flag and no + refspec', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    await g.commitAll(wt.path, 'fix');
+    const realSpawn = Bun.spawn;
+    const argvs: string[][] = [];
+    const spy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts: unknown) => {
+      argvs.push([...cmd]);
+      return (realSpawn as (c: string[], o: unknown) => unknown)(cmd, opts);
+    }) as unknown as typeof Bun.spawn);
+    try {
+      await g.pushPlain({ path: wt.path, sourceRefName: 'refs/heads/feat/x', expectedRemoteSha: head });
+    } finally {
+      spy.mockRestore();
+    }
+    const push = argvs.find((a) => a.includes('push'));
+    expect(push).toBeDefined();
+    expect(push!.some((a) => /^--force/.test(a))).toBe(false);
+    expect(push!.some((a) => a.startsWith('+'))).toBe(false);
+    expect(push!.some((a) => a === '-f')).toBe(false);
   });
 });
 

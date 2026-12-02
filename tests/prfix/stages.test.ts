@@ -8,6 +8,7 @@ import {
   createPrIntakeStage,
   createPrWorktreeStage,
   createPushRebasedStage,
+  createReplyThreadsStage,
 } from '../../src/prfix/stages.ts';
 import { renderSuccessComment } from '../../src/prfix/comment.ts';
 import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
@@ -321,6 +322,156 @@ describe('push-rebased', () => {
     const state = st();
     await expect(createPushRebasedStage({ git }).execute(state, makeCtx())).rejects.toThrow('rejected');
     expect(state.outputs.pushed).toBeUndefined();
+  });
+
+  describe('without a rebase', () => {
+    const mkPlain = () => {
+      const push = mock(async (_a: unknown) => {});
+      const pushPlain = mock(async (_a: unknown) => {});
+      const headSha = mock(async (_p: string) => 'fix0000');
+      return { git: { push, pushPlain, headSha } as unknown as PrFixGit, push, pushPlain };
+    };
+    const noRebase = () => makeState({ prFixInput: FULL_INPUT, worktree, commentFix: commentFix({ rebase: false }) });
+
+    it('push-rebased without a rebase output pushes plain, leased on the start head', async () => {
+      const { git, push, pushPlain } = mkPlain();
+      const out = await createPushRebasedStage({ git }).execute(noRebase(), makeCtx());
+      expect(pushPlain.mock.calls[0]?.[0]).toEqual({
+        path: '/w/p',
+        sourceRefName: 'refs/heads/feature',
+        expectedRemoteSha: 'start00',
+      });
+      expect(push).not.toHaveBeenCalled();
+      expect(out.outputs.pushedCommit).toBe('fix0000');
+      expect(out.outputs.pushed).toBe(true);
+    });
+
+    it('push-rebased with a rebase output still uses the lease push', async () => {
+      const { git, push, pushPlain } = mkPlain();
+      const state = makeState({ prFixInput: FULL_INPUT, worktree, rebase: REBASE, commentFix: commentFix({ rebase: true }) });
+      await createPushRebasedStage({ git }).execute(state, makeCtx());
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(pushPlain).not.toHaveBeenCalled();
+    });
+
+    it('push-rebased in a dry run pushes nothing in either mode', async () => {
+      const { git, push, pushPlain } = mkPlain();
+      const plain = await createPushRebasedStage({ git }).execute(noRebase(), makeCtx(true));
+      const rebased = await createPushRebasedStage({ git }).execute(st(), makeCtx(true));
+      expect(push).not.toHaveBeenCalled();
+      expect(pushPlain).not.toHaveBeenCalled();
+      expect(plain.outputs.pushed).toBeUndefined();
+      expect(rebased.outputs.pushed).toBeUndefined();
+    });
+
+    it('needs a rebase or a comment fix', async () => {
+      const { git } = mkPlain();
+      const state = makeState({ prFixInput: FULL_INPUT, worktree });
+      await expect(createPushRebasedStage({ git }).execute(state, makeCtx())).rejects.toThrow(/rebase or a comment fix/);
+    });
+  });
+});
+
+describe('pr-comment without a rebase', () => {
+  it('posts the comment-job variant', async () => {
+    const { ado, createPullRequestThread } = fakeAdo(PR);
+    const cf = commentFix({
+      headSha: 'fix0000',
+      results: [{ threadId: 7, action: 'fixed', text: 'done' }],
+    });
+    const state = makeState({ prFixInput: FULL_INPUT, commentFix: cf, pushedCommit: 'fix0000' });
+    await createPrCommentStage({ ado }).execute(state, makeCtx());
+    const content = (createPullRequestThread.mock.calls[0]?.[0] as { content: string }).content;
+    expect(content).toBe(
+      renderSuccessComment({ pr: PR, commentFix: cf, newHead: 'fix0000', skippedVerification: false, keepEnv: false }),
+    );
+    expect(content).toContain('## Review comments addressed');
+  });
+
+  it('throws without a rebase or a comment fix', async () => {
+    const { ado } = fakeAdo(PR);
+    const state = makeState({ prFixInput: FULL_INPUT });
+    await expect(createPrCommentStage({ ado }).execute(state, makeCtx())).rejects.toThrow(/rebase or a comment fix/);
+  });
+});
+
+describe('reply-threads', () => {
+  const cf = () =>
+    commentFix({
+      headSha: 'fix0000',
+      threads: [
+        { threadId: 7, file: '/a.al', line: 3, firstCommentId: 11, comments: [], instruction: null },
+        { threadId: 8, file: null, line: null, firstCommentId: 21, comments: [], instruction: null },
+      ],
+      results: [
+        { threadId: 7, action: 'fixed', text: 'renamed' },
+        { threadId: 8, action: 'declined', text: 'not needed' },
+        { threadId: 99, action: 'fixed', text: 'orphan' },
+      ],
+    });
+  const pushedState = () => makeState({ prFixInput: FULL_INPUT, commentFix: cf(), pushed: true, pushedCommit: 'fix0000' });
+  const mkAdo = () => {
+    const reply = mock(async (_a: unknown, _o?: unknown) => {});
+    return { ado: { replyToPullRequestThread: reply } as unknown as AdoClient, reply };
+  };
+
+  it('replies once per result, parented on the first comment', async () => {
+    const { ado, reply } = mkAdo();
+    await createReplyThreadsStage({ ado }).execute(pushedState(), makeCtx());
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(reply.mock.calls[0]?.[0]).toEqual({
+      repositoryName: 'repo',
+      pullRequestId: 42,
+      threadId: 7,
+      parentCommentId: 11,
+      content: 'Fixed in `fix0000`: renamed',
+    });
+    expect(reply.mock.calls[1]?.[0]).toEqual({
+      repositoryName: 'repo',
+      pullRequestId: 42,
+      threadId: 8,
+      parentCommentId: 21,
+      content: 'Not changed: not needed',
+    });
+  });
+
+  it('continues after a failed reply and does not throw', async () => {
+    const { ado, reply } = mkAdo();
+    reply.mockImplementationOnce(async () => {
+      throw new Error('ado down');
+    });
+    const ctx = makeCtx();
+    await createReplyThreadsStage({ ado }).execute(pushedState(), ctx);
+    expect(reply).toHaveBeenCalledTimes(2);
+    const warn = ctx.logger.warn as ReturnType<typeof mock>;
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('ado down'))).toBe(true);
+  });
+
+  it('redacts the PAT from a failure it logs', async () => {
+    const { ado, reply } = mkAdo();
+    reply.mockImplementationOnce(async () => {
+      throw new Error('boom secret-pat-value');
+    });
+    const ctx = makeCtx();
+    ctx.config = { ...ctx.config, pat: 'secret-pat-value' };
+    await createReplyThreadsStage({ ado }).execute(pushedState(), ctx);
+    const warn = ctx.logger.warn as ReturnType<typeof mock>;
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('secret-pat-value'))).toBe(false);
+  });
+
+  it('does not run when nothing was pushed', () => {
+    const { ado } = mkAdo();
+    const stage = createReplyThreadsStage({ ado });
+    expect(stage.name).toBe('reply-threads');
+    expect(stage.canRun(makeState({ prFixInput: FULL_INPUT, commentFix: cf() }))).toBe(false);
+    expect(stage.canRun(makeState({ prFixInput: FULL_INPUT, pushed: true }))).toBe(false);
+    expect(stage.canRun(pushedState())).toBe(true);
+  });
+
+  it('posts nothing in a dry run', async () => {
+    const { ado, reply } = mkAdo();
+    await createReplyThreadsStage({ ado }).execute(pushedState(), makeCtx(true));
+    expect(reply).not.toHaveBeenCalled();
   });
 });
 

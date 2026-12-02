@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'bun:test';
-import { renderFailureComment, renderSuccessComment } from '../../src/prfix/comment.ts';
-import type { PrFixOutcome, RebaseOutput } from '../../src/prfix/types.ts';
+import {
+  renderCommentFixSection,
+  renderFailureComment,
+  renderSuccessComment,
+  renderThreadReply,
+} from '../../src/prfix/comment.ts';
+import type { CommentFixOutput, PrFixOutcome, RebaseOutput } from '../../src/prfix/types.ts';
 import type { PullRequestDetails, VerificationOutput } from '../../src/types/index.ts';
 
 const pr: PullRequestDetails = {
@@ -254,5 +259,80 @@ describe('renderSuccessComment renumber section', () => {
   it('has no renumber section when nothing was renumbered', () => {
     const c = renderSuccessComment({ pr, rebase: clean, renumbered: [], verification: verified, skippedVerification: false, keepEnv: false });
     expect(c).not.toContain('Renumbered');
+  });
+});
+
+function cfix(over: Partial<CommentFixOutput> = {}): CommentFixOutput {
+  return {
+    rebase: false,
+    startHead: 'start11111111',
+    headBeforeFix: '',
+    headSha: 'newhead2222222',
+    threads: [
+      { threadId: 7, file: '/a.al', line: 3, firstCommentId: 1, comments: [], instruction: null },
+      { threadId: 8, file: null, line: null, firstCommentId: 2, comments: [], instruction: null },
+    ],
+    dropped: [{ threadId: 9, reason: 'already resolved' }],
+    results: [
+      { threadId: 7, action: 'fixed', text: 'renamed it' },
+      { threadId: 8, action: 'declined', text: 'not needed' },
+    ],
+    rounds: [],
+    verdict: null,
+    ...over,
+  };
+}
+
+describe('comment-job rendering', () => {
+  it('renderSuccessComment without a rebase has no force-update section', () => {
+    const c = renderSuccessComment({ pr, commentFix: cfix(), verification: verified, skippedVerification: false, keepEnv: false });
+    expect(c).not.toContain('force-updated');
+    expect(c).not.toContain('Rebased onto');
+    expect(c).not.toContain('### Conflicts');
+    expect(c).toContain('## Review comments addressed');
+    expect(c).toContain('`start11` → `newhead`');
+    expect(c).toContain('### Verification');
+  });
+
+  it('renderSuccessComment with a rebase and comment fixes lists both', () => {
+    const c = renderSuccessComment({
+      pr,
+      rebase: clean,
+      commentFix: cfix({ rebase: true }),
+      verification: verified,
+      skippedVerification: false,
+      keepEnv: false,
+    });
+    expect(c).toContain('Rebased onto main @ bbbbbbb');
+    expect(c).toContain('### Review comments');
+    expect(c.indexOf('### Review comments')).toBeLessThan(c.indexOf('### Verification'));
+    expect(c).toContain('force-updated');
+  });
+
+  it('renders one line per result and per dropped thread', () => {
+    expect(renderCommentFixSection(cfix())).toEqual([
+      '### Review comments',
+      '',
+      '- fixed: `/a.al:3` — renamed it',
+      '- declined: (general) — not needed',
+      '- not addressed (already resolved): thread 9',
+    ]);
+    expect(renderCommentFixSection(cfix({ results: [] }))).toEqual([]);
+  });
+
+  it('a fixer text with newlines, a heading and backticks stays one list item', () => {
+    const text = 'done\n## Hacked\n```';
+    const section = renderCommentFixSection(cfix({ results: [{ threadId: 7, action: 'fixed', text }], dropped: [] }));
+    expect(section).toHaveLength(3);
+    expect(section.some((l) => l.startsWith('## Hacked'))).toBe(false);
+    const reply = renderThreadReply({ result: { threadId: 7, action: 'fixed', text }, pushedSha: 'abcdef123456' });
+    expect(reply).not.toContain('\n');
+    expect(reply).toStartWith('Fixed in `abcdef1`: done');
+  });
+
+  it('renderThreadReply declined and truncated', () => {
+    expect(renderThreadReply({ result: { threadId: 1, action: 'declined', text: 'no' }, pushedSha: 'abc' })).toBe('Not changed: no');
+    const long = renderThreadReply({ result: { threadId: 1, action: 'declined', text: 'x'.repeat(5000) }, pushedSha: 'abc' });
+    expect(long.length).toBeLessThan(2100);
   });
 });

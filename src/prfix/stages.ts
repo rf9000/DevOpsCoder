@@ -18,7 +18,7 @@ import {
   type CollisionGroup,
 } from './al-objects.ts';
 import type { PrFixConfig } from './config.ts';
-import { renderSuccessComment } from './comment.ts';
+import { renderSuccessComment, renderThreadReply } from './comment.ts';
 import { NINJA_MAX_ASSIGN_ATTEMPTS, NinjaAssignRefusedError, isNinjaAuthError, type NinjaClient } from './ninja.ts';
 
 /**
@@ -330,10 +330,21 @@ export function createPushRebasedStage(deps: { git: PrFixGit }): Stage {
       const { pr } = inputOf(state);
       const wt = state.outputs.worktree as WorktreeContext | undefined;
       const rebase = state.outputs.rebase as RebaseOutput | undefined;
-      if (!wt || !rebase) throw new Error('push-rebased requires state.outputs.worktree and .rebase');
+      const commentFix = state.outputs.commentFix as CommentFixOutput | undefined;
+      if (!wt) throw new Error('push-rebased requires state.outputs.worktree');
+      if (!rebase && !commentFix) throw new Error('push-rebased requires a rebase or a comment fix');
       state.outputs.pushedCommit = await deps.git.headSha(wt.path);
       if (ctx.config.dryRun) return state;
-      await deps.git.push({ path: wt.path, sourceRefName: pr.sourceRefName, expectedRemoteSha: rebase.preRebaseSha });
+      if (rebase) {
+        await deps.git.push({ path: wt.path, sourceRefName: pr.sourceRefName, expectedRemoteSha: rebase.preRebaseSha });
+      } else {
+        // No rebase: the push adds commits on the PR head, so it must fast-forward. No force of any kind.
+        await deps.git.pushPlain({
+          path: wt.path,
+          sourceRefName: pr.sourceRefName,
+          expectedRemoteSha: (commentFix as CommentFixOutput).startHead,
+        });
+      }
       // From here on the remote branch is the rebased one: fixPr reports any
       // later failure as `rebased` rather than claiming nothing changed.
       state.outputs.pushed = true;
@@ -359,11 +370,13 @@ export function createPrCommentStage(deps: {
       if (ctx.config.dryRun) return state;
       const input = inputOf(state);
       const rebase = state.outputs.rebase as RebaseOutput | undefined;
-      if (!rebase) throw new Error('pr-comment requires state.outputs.rebase');
+      const commentFix = state.outputs.commentFix as CommentFixOutput | undefined;
+      if (!rebase && !commentFix) throw new Error('pr-comment requires a rebase or a comment fix');
       const content = renderSuccessComment({
         pr: input.pr,
         rebase,
-        newHead: finalHeadSha(state.outputs) ?? rebase.newHeadSha,
+        commentFix,
+        newHead: finalHeadSha(state.outputs) ?? rebase?.newHeadSha,
         renumbered: (state.outputs.renumber as RenumberOutput | undefined)?.renumbered ?? [],
         verification: state.outputs.verification as VerificationOutput | undefined,
         environment: state.outputs.environment as EnvironmentOutput | undefined,
@@ -378,6 +391,46 @@ export function createPrCommentStage(deps: {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         ctx.logger.warn(`pr-comment: success comment on PR ${input.pullRequestId} not posted :: ${redactPat(msg, ctx.config.pat)}`);
+      }
+      return state;
+    },
+  };
+}
+
+/**
+ * Replies on each chosen thread once the fix is pushed. Best-effort like
+ * `pr-comment`: a failed reply is logged and the loop goes on; the stage never throws.
+ */
+export function createReplyThreadsStage(deps: { ado: AdoClient }): Stage {
+  return {
+    name: 'reply-threads',
+    costFree: true,
+    canRun: (state) => state.outputs.commentFix !== undefined && state.outputs.pushed === true,
+    async execute(state, ctx) {
+      const commentFix = state.outputs.commentFix as CommentFixOutput | undefined;
+      if (!commentFix || ctx.config.dryRun) return state;
+      const input = inputOf(state);
+      const pushedSha = finalHeadSha(state.outputs) ?? commentFix.headSha;
+      for (const result of commentFix.results) {
+        const snapshot = commentFix.threads.find((t) => t.threadId === result.threadId);
+        if (!snapshot) continue;
+        try {
+          await deps.ado.replyToPullRequestThread(
+            {
+              repositoryName: input.repository,
+              pullRequestId: input.pullRequestId,
+              threadId: result.threadId,
+              parentCommentId: snapshot.firstCommentId,
+              content: renderThreadReply({ result, pushedSha }),
+            },
+            { signal: ctx.signal },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.logger.warn(
+            `reply-threads: reply on thread ${result.threadId} of PR ${input.pullRequestId} not posted :: ${redactPat(msg, ctx.config.pat)}`,
+          );
+        }
       }
       return state;
     },
