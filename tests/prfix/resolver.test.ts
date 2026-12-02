@@ -1,4 +1,5 @@
 import { describe, it, expect, mock } from 'bun:test';
+import { devNull } from 'os';
 import {
   RESOLVER_BASH_ALLOW,
   buildResolverPrompt,
@@ -125,6 +126,11 @@ describe('resolveConflict', () => {
     expect(args.maxTurns).toBe(17);
     expect(args.systemPromptAppend).toBe('SYSTEM');
     expect(args.settingSources).toEqual(['project']);
+    expect(args.env).toEqual({
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: devNull,
+    });
     expect(args.canUseTool).toBeDefined();
     expect(args.prompt).toContain(step.commit);
     const cost = state.outputs.cost as { perStage: Record<string, { usd: number }> };

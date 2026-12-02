@@ -86,6 +86,23 @@ function capDiff(text: string): string {
   return text.length > DIFF_CAP_CHARS ? `${text.slice(0, DIFF_CAP_CHARS)}\n… (truncated)` : text;
 }
 
+/**
+ * The same `core.hooksPath=<null device>` override every PrFixGit call passes
+ * with `-c`, as git's environment-based config, for an agent session in a PR
+ * worktree: the session runs git there itself (and so does anything it
+ * spawns), and a relative `core.hooksPath` would run a hook file an earlier
+ * fixer commit placed, with the PAT in the environment. A `GIT_CONFIG_COUNT`
+ * already in the process environment is overwritten, not merged with: this
+ * pipeline sets none, and counting on one would make the override depend on it.
+ */
+export function gitHooksDisabledEnv(): Record<string, string> {
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.hooksPath',
+    GIT_CONFIG_VALUE_0: devNull,
+  };
+}
+
 /** Split `-z` output; NUL-separated names are never quoted or escaped. */
 function splitNul(out: string): string[] {
   return out.split('\0').filter(Boolean);

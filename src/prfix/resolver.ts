@@ -12,7 +12,7 @@ import { createCostTracker } from '../utils/cost-tracker.ts';
 import { effortFor, modelFor } from '../utils/model-selection.ts';
 import { createPathEscapeFilter } from '../utils/path-escape-filter.ts';
 import { createToolUsageTracker } from '../utils/tool-usage-tracker.ts';
-import type { RebaseStep } from './prfix-git.ts';
+import { gitHooksDisabledEnv, type RebaseStep } from './prfix-git.ts';
 
 /**
  * Read-only Bash for the resolver. The resolver runs mid-rebase: `git add`,
@@ -108,6 +108,8 @@ export async function resolveConflict(a: {
         cwd: a.worktreePath,
         systemPromptAppend: a.promptTemplate,
         settingSources: ['project'],
+        // The session runs git in the worktree itself: no hooks there either.
+        env: gitHooksDisabledEnv(),
         maxTurns: a.maxTurns,
         canUseTool,
         signal: a.signal,

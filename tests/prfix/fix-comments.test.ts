@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, mock } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { devNull, tmpdir } from 'os';
 import { join } from 'path';
 import {
   MAX_THREAD_PROMPT_CHARS,
@@ -839,6 +839,13 @@ describe('fix-comments containment', () => {
     }
     for (const t of args.tools ?? []) expect(args.disallowedTools).not.toContain(t);
     expect(args.settingSources).toEqual(['project']);
+    // The session runs git in the worktree itself; a relative core.hooksPath
+    // must not run a hook the fixer committed.
+    expect(args.env).toEqual({
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: devNull,
+    });
     expect(args.maxTurns).toBe(makeTestConfig().coderMaxTurns);
     expect(typeof args.canUseTool).toBe('function');
   });

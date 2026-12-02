@@ -22,7 +22,7 @@ import {
   STRUCTURED_OUTPUT_DENIED_TOOLS,
 } from '../pipeline/stages/_stage-helpers.ts';
 import type { PrFixConfig } from './config.ts';
-import type { PrFixGit } from './prfix-git.ts';
+import { gitHooksDisabledEnv, type PrFixGit } from './prfix-git.ts';
 import {
   NoChangesError,
   RoundAbandonedError,
@@ -636,6 +636,8 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
               cwd: path,
               systemPromptAppend: deps.promptTemplate,
               settingSources: ['project'],
+              // The session runs git in the worktree itself: no hooks there either.
+              env: gitHooksDisabledEnv(),
               maxTurns: prfix.app.fixCommentsMaxTurns ?? prfix.app.coderMaxTurns,
               canUseTool,
               signal: ctx.signal,

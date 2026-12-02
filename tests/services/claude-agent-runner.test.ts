@@ -44,6 +44,7 @@ import {
   STRUCTURED_OUTPUT_INSTRUCTION,
 } from '../../src/services/claude-agent-runner.ts';
 import { createToolUsageCollector } from '../../src/services/tool-usage-collector.ts';
+import { continiaProcessEnv } from '../../src/services/continia-cli.ts';
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -162,6 +163,24 @@ describe('buildQueryOptions', () => {
     const adEnv = adOpts.env as Record<string, string | undefined>;
     expect(adEnv.CONTINIA_AUTH_METHOD).toBe('azure-ad');
     expect('CONTINIA_API_TOKEN' in adEnv).toBe(false);
+  });
+
+  it('merges args.env over the base session env', () => {
+    const base = buildQueryOptions(minimalArgs, deps).env as Record<string, string | undefined>;
+    const opts = buildQueryOptions(
+      { ...minimalArgs, env: { GIT_CONFIG_COUNT: '1', CONTINIA_AUTH_METHOD: 'override' } },
+      deps,
+    );
+    const env = opts.env as Record<string, string | undefined>;
+    expect(env.GIT_CONFIG_COUNT).toBe('1');
+    expect(env.CONTINIA_AUTH_METHOD).toBe('override');
+    expect(env.CONTINIA_API_TOKEN).toBe(base.CONTINIA_API_TOKEN);
+    expect(env.PATH).toBe(base.PATH);
+  });
+
+  it('a call without env gets exactly the base session env', () => {
+    const opts = buildQueryOptions(minimalArgs, deps);
+    expect(opts.env).toEqual(continiaProcessEnv(baseConfig));
   });
 
   it('label is not forwarded to the SDK — it is only for the cost log line', () => {

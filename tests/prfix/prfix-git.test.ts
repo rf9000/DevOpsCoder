@@ -4,7 +4,7 @@ import { join } from 'path';
 import { devNull, tmpdir } from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { createPrFixGit } from '../../src/prfix/prfix-git.ts';
+import { createPrFixGit, gitHooksDisabledEnv } from '../../src/prfix/prfix-git.ts';
 import { applyWorktreeOverlay } from '../../src/services/worktree-overlay.ts';
 import { HeadMovedError } from '../../src/suggestions/suggestion-git.ts';
 import { makeTestConfig } from '../helpers/app-config.ts';
@@ -668,6 +668,39 @@ describe('hooks disabled on every git call', () => {
     const commit = gitCalls.find((a) => a.includes('commit'))!;
     expect(commit.slice(commit.indexOf('commit'))).toContain('--no-verify');
     expect(commit.filter((a) => a.startsWith('core.hooksPath='))).toHaveLength(1);
+  }, 120000);
+});
+
+describe('gitHooksDisabledEnv', () => {
+  it('a git process spawned with it runs no hook from a relative core.hooksPath', async () => {
+    // What an agent session in a PR worktree runs: plain git, with the env only.
+    await runGit(['config', 'core.hooksPath', '.githooks'], targetRepoPath);
+    mkdirSync(join(targetRepoPath, '.githooks'), { recursive: true });
+    const markers = join(root, 'env-hook-markers');
+    mkdirSync(markers, { recursive: true });
+    const markerDir = markers.replace(/\\/g, '/');
+    const hooks = ['pre-commit', 'post-commit', 'post-index-change', 'reference-transaction'];
+    for (const h of hooks) {
+      writeFileSync(join(targetRepoPath, '.githooks', h), `#!/bin/sh\necho ran > "${markerDir}/${h}"\nexit 0\n`, 'utf-8');
+      chmodSync(join(targetRepoPath, '.githooks', h), 0o755);
+    }
+    const ran = () => hooks.filter((h) => existsSync(join(markers, h)));
+    const withEnv = (a: string[], env?: Record<string, string>) =>
+      execFileAsync('git', a, { cwd: targetRepoPath, encoding: 'utf-8', env: { ...process.env, ...env } });
+
+    const off = gitHooksDisabledEnv();
+    writeFileSync(join(targetRepoPath, 'Feature.al'), 'edited\n', 'utf-8');
+    await withEnv(['status'], off);
+    await withEnv(['add', '-A'], off);
+    await withEnv(['commit', '-m', 'fix'], off);
+    expect(ran()).toEqual([]);
+
+    // Control: the same calls without the env do run them.
+    writeFileSync(join(targetRepoPath, 'Feature.al'), 'edited again\n', 'utf-8');
+    await withEnv(['add', '-A']);
+    await withEnv(['commit', '-m', 'control']);
+    expect(ran()).toContain('pre-commit');
+    expect(ran()).toContain('post-commit');
   }, 120000);
 });
 

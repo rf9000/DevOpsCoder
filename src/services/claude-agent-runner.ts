@@ -142,7 +142,11 @@ export function buildQueryOptions<T>(
   // Skills such as continia-deploy run the Continia CLI from inside the
   // session, so it gets the same auth method as the pipeline's own calls, and
   // no token in azure-ad mode.
-  opts.env = continiaProcessEnv(deps.config);
+  // A stage's own variables go on top; a call without any keeps the base as is.
+  opts.env =
+    args.env === undefined
+      ? continiaProcessEnv(deps.config)
+      : { ...continiaProcessEnv(deps.config), ...args.env };
 
   // Merged centrally rather than per stage: a deny rule is the one control that
   // works in every permission mode, and a baseline that each of the eight call

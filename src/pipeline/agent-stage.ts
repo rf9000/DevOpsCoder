@@ -22,6 +22,8 @@ export interface AgentRunArgs<T> {
   cwd?: string;
   systemPromptAppend?: string;
   settingSources?: SettingSource[];
+  /** Extra environment variables for the session, merged over the runner's base environment. */
+  env?: Record<string, string>;
   canUseTool?: CanUseToolFn;
   /** Optional AbortSignal. When aborted, the runner throws an AbortError. */
   signal?: AbortSignal;
