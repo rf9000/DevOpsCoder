@@ -3,6 +3,7 @@ import {
   MAX_THREAD_PROMPT_CHARS,
   buildFixCommentsPrompt,
   createFixCommentsStage,
+  isProtectedPath,
   type BuildFixCommentsPromptArgs,
 } from '../../src/prfix/fix-comments.ts';
 import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
@@ -442,5 +443,113 @@ describe('createFixCommentsStage', () => {
       CostExceededError,
     );
     expect(r.calls.length).toBe(0);
+  });
+});
+
+describe('fix-comments pending, protected paths and honest results', () => {
+  const pendingCf = (over: Partial<CommentFixOutput> = {}) =>
+    commentFix({ rounds: [round(1)], pending: { by: 'rf', instruction: 'again' }, ...over });
+
+  it('pending survives an abort from the runner', async () => {
+    const { git } = fakeGit();
+    const state = makeState(pendingCf());
+    const abort = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    await expect(stage(git, fakeRunner(() => abort).runner).execute(state, makeCtx())).rejects.toThrow('aborted');
+    expect(cfOf(state).pending).toEqual({ by: 'rf', instruction: 'again' });
+    expect(cfOf(state).rounds).toHaveLength(1);
+  });
+
+  it('pending survives the cost cap before the call', async () => {
+    const { git } = fakeGit();
+    const state = makeState(pendingCf(), { cost: { total: 5, perStage: {} } });
+    await expect(stage(git, fakeRunner().runner, prfixConfig(1)).execute(state, makeCtx())).rejects.toBeInstanceOf(
+      CostExceededError,
+    );
+    expect(cfOf(state).pending).toBeDefined();
+  });
+
+  it('pending survives a CostExceededError thrown by the runner', async () => {
+    const { git } = fakeGit();
+    const state = makeState(pendingCf());
+    const r = fakeRunner(() => new CostExceededError(9, 5, 'fix-comments'));
+    await expect(stage(git, r.runner).execute(state, makeCtx())).rejects.toBeInstanceOf(CostExceededError);
+    expect(cfOf(state).pending).toBeDefined();
+  });
+
+  it('pending is consumed when a round is recorded: gate-only, commit, abandoned', async () => {
+    const gateOnly = makeState(
+      commentFix({
+        rounds: [round(1, { gate: { verdict: 'red', coderFixable: false, failure: 'env' } })],
+        pending: { by: 'auto', instruction: null },
+      }),
+    );
+    await stage(fakeGit().git, fakeRunner().runner).execute(gateOnly, makeCtx());
+    expect(cfOf(gateOnly).pending).toBeUndefined();
+
+    const committed = makeState(pendingCf());
+    await stage(fakeGit().git, fakeRunner().runner).execute(committed, makeCtx());
+    expect(cfOf(committed).pending).toBeUndefined();
+
+    const abandoned = makeState(pendingCf());
+    await expect(
+      stage(fakeGit().git, fakeRunner(() => new Error('x')).runner).execute(abandoned, makeCtx()),
+    ).rejects.toBeInstanceOf(RoundAbandonedError);
+    expect(cfOf(abandoned).pending).toBeUndefined();
+  });
+
+  it('isProtectedPath', () => {
+    for (const p of ['.claude/settings.json', 'sub/.claude/skills/x/SKILL.md', 'CLAUDE.md', 'app/CLAUDE.md', '.mcp.json', '.CLAUDE\\settings.json']) {
+      expect(isProtectedPath(p)).toBe(true);
+    }
+    for (const p of ['src/Claude.Codeunit.al', 'docs/claude.md.txt', 'src/a.al']) {
+      expect(isProtectedPath(p)).toBe(false);
+    }
+  });
+
+  it('canUseTool denies Write and Edit on protected paths and allows ordinary ones', async () => {
+    const r = fakeRunner();
+    await stage(fakeGit().git, r.runner).execute(makeState(), makeCtx());
+    const can = r.calls[0]!.canUseTool!;
+    expect((await can('Write', { file_path: '/w/prfix-42/.claude/settings.json' })).behavior).toBe('deny');
+    expect((await can('Edit', { file_path: '/w/prfix-42/.claude/settings.json' })).behavior).toBe('deny');
+    expect((await can('Write', { file_path: '/w/prfix-42/src/a.al' })).behavior).toBe('allow');
+  });
+
+  it('a protected dirty path resets and fails the round without committing', async () => {
+    const entries = [' M src/a.al', '?? .claude/settings.json'];
+    const g1 = fakeGit({ dirty: entries });
+    const s1 = makeState();
+    await expect(stage(g1.git, fakeRunner().runner).execute(s1, makeCtx())).rejects.toThrow(
+      'fix-comments changed a protected path',
+    );
+    expect(g1.calls.commitAll).not.toHaveBeenCalled();
+    expect(g1.calls.resetHard.mock.calls.at(-1)).toEqual(['/w/prfix-42', BASELINE]);
+
+    const g2 = fakeGit({ dirty: ['R  .claude/x.json', 'old.json'] });
+    const s2 = makeState(pendingCf());
+    await expect(stage(g2.git, fakeRunner().runner).execute(s2, makeCtx())).rejects.toBeInstanceOf(
+      RoundAbandonedError,
+    );
+    expect(cfOf(s2).rounds[1]?.error).toContain('fix-comments changed a protected path');
+    expect(g2.calls.commitAll).not.toHaveBeenCalled();
+  });
+
+  it('a fixed result is stored as declined when nothing was committed', async () => {
+    const { git } = fakeGit({ commit: null });
+    const state = makeState(commentFix({ rebase: true }));
+    await stage(git, fakeRunner().runner).execute(state, makeCtx());
+    expect(cfOf(state).results).toEqual([
+      { threadId: 7, action: 'declined', text: 'reported fixed, but nothing was changed: t' },
+    ]);
+  });
+
+  it('a dirty tree after the commit on round 2 abandons the round with the error recorded', async () => {
+    const { git, calls } = fakeGit({ dirty: ['?? bin/x.app'] });
+    const state = makeState(pendingCf());
+    await expect(stage(git, fakeRunner().runner).execute(state, makeCtx())).rejects.toBeInstanceOf(
+      RoundAbandonedError,
+    );
+    expect(cfOf(state).rounds[1]?.error).toContain('bin/x.app');
+    expect(calls.resetHard.mock.calls.at(-1)).toEqual(['/w/prfix-42', BASELINE]);
   });
 });

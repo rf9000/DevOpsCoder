@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AgentRunner } from '../pipeline/agent-stage.ts';
+import type { AgentRunner, CanUseToolFn } from '../pipeline/agent-stage.ts';
 import type { Stage } from '../pipeline/stage.ts';
 import { AgentOutputParseError } from '../services/claude-agent-runner.ts';
 import type { DiscoveredSkill } from '../services/skill-loader.ts';
@@ -196,6 +196,43 @@ export interface FixCommentsStageDeps {
   discoveredSkills: DiscoveredSkill[];
 }
 
+const PROTECTED_BASENAMES = new Set(['claude.md', 'claude.local.md', '.mcp.json']);
+
+/**
+ * Paths the fixer must never create or change: project settings, hooks and
+ * memory files that the next session would load with more authority than the
+ * Bash allowlist grants. Any depth, case-insensitive, `\` and `/` alike.
+ */
+export function isProtectedPath(p: string): boolean {
+  const segments = p.toLowerCase().split(/[\\/]+/).filter((s) => s.length > 0);
+  if (segments.includes('.claude')) return true;
+  const base = segments.at(-1);
+  return base !== undefined && PROTECTED_BASENAMES.has(base);
+}
+
+function createProtectedPathFilter(): CanUseToolFn {
+  return async (toolName, input) => {
+    if (toolName !== 'Edit' && toolName !== 'Write' && toolName !== 'NotebookEdit') return { behavior: 'allow' };
+    for (const key of ['file_path', 'notebook_path']) {
+      const v = input[key];
+      if (typeof v === 'string' && isProtectedPath(v)) {
+        return { behavior: 'deny', message: `${toolName} on a protected path is not allowed: ${v}` };
+      }
+    }
+    return { behavior: 'allow' };
+  };
+}
+
+/**
+ * The protected paths named by one `git status --porcelain -z` entry: `XY path`,
+ * or a bare path (the old name that follows a rename entry). Both readings are
+ * checked, so an odd entry cannot hide a path.
+ */
+function protectedEntryPaths(entry: string): string[] {
+  const stripped = /^[ MADRCUT?!]{2} /.test(entry) ? entry.slice(3) : entry;
+  return isProtectedPath(stripped) || isProtectedPath(entry) ? [stripped] : [];
+}
+
 function oneLine(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length <= MAX_COMMIT_LINE_TEXT ? flat : `${flat.slice(0, MAX_COMMIT_LINE_TEXT - 3)}...`;
@@ -228,18 +265,24 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       }
       const path = worktree.path;
       const n = cf.rounds.length + 1;
+      // `pending` is consumed only when a round record is pushed: an abort, the
+      // cost cap or a timeout records no round, and the resumed run must still
+      // see the admin's instruction (and not mistake itself for a gate-only round).
       const pending = cf.pending;
-      delete cf.pending;
       const by = pending?.by ?? (state.outputs.prFixTriggeredBy as string | undefined) ?? 'unknown';
       const instruction = pending?.instruction ?? null;
       const at = ctx.now().toISOString();
+      const pushRound = (r: FixRound): void => {
+        cf.rounds.push(r);
+        delete cf.pending;
+      };
 
       const baseline = await git.headSha(path);
       if (n === 1) cf.headBeforeFix = baseline;
 
       const previous = cf.rounds[n - 2];
       if (n > 1 && previous?.gate?.verdict === 'red' && !previous.gate.coderFixable && instruction === null) {
-        cf.rounds.push({ n, at, by, instruction, summary: null, commit: null, gate: null, costUsd: 0, error: null });
+        pushRound({ n, at, by, instruction, summary: null, commit: null, gate: null, costUsd: 0, error: null });
         return state;
       }
 
@@ -265,10 +308,19 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       const canUseTool = composeCanUseTool([
         createBashAllowlist({ allow: FIX_COMMENTS_BASH_ALLOW, deny: FIX_COMMENTS_BASH_DENY }),
         createPathEscapeFilter(path),
+        createProtectedPathFilter(),
       ]);
       const cost = createCostTracker(state);
       const tools = createToolUsageTracker(state);
       let roundCost = 0;
+      // Ends the round as failed. Round 1 has nothing to hold on to, so it
+      // throws; a later round is recorded and abandoned so the job stays held.
+      const failRound = async (message: string, reset = true): Promise<never> => {
+        if (reset) await git.resetHard(path, baseline);
+        if (n === 1) throw new Error(message);
+        pushRound({ n, at, by, instruction, summary: null, commit: null, gate: null, costUsd: roundCost, error: message });
+        throw new RoundAbandonedError(message);
+      };
 
       let value: FixCommentsOutput;
       try {
@@ -313,9 +365,14 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       } catch (err) {
         await git.resetHard(path, baseline);
         if (err instanceof CostExceededError || isAbortError(err) || ctx.signal.aborted || n === 1) throw err;
-        const error = errorText(err);
-        cf.rounds.push({ n, at, by, instruction, summary: null, commit: null, gate: null, costUsd: roundCost, error });
-        throw new RoundAbandonedError(error);
+        return failRound(errorText(err), false);
+      }
+
+      // The tool filter cannot see `git mv` into a protected path, so look at
+      // what the fixer left behind before anything is committed.
+      const protectedPaths = (await git.dirtyPaths(path)).flatMap(protectedEntryPaths);
+      if (protectedPaths.length > 0) {
+        return failRound(`fix-comments changed a protected path: ${[...new Set(protectedPaths)].join(', ')}`);
       }
 
       const reported = value.threads.filter((t) => cf.threads.some((c) => c.threadId === t.threadId));
@@ -323,15 +380,22 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
 
       const dirty = await git.dirtyPaths(path);
       if (dirty.length > 0) {
-        await git.resetHard(path, baseline);
-        throw new Error(`fix-comments left files that are not in its commit: ${dirty.join(', ')}`);
+        return failRound(`fix-comments left files that are not in its commit: ${dirty.join(', ')}`);
       }
 
       // Merge into the latest-per-thread results. Ids that are not chosen threads are ignored.
+      // With nothing committed, "fixed" is not true of the branch: a reply on the PR
+      // thread must never claim it.
       const chosen = new Set(cf.threads.map((t) => t.threadId));
       const merged = new Map(cf.results.map((r) => [r.threadId, r] as const));
       for (const t of value.threads) {
-        if (chosen.has(t.threadId)) merged.set(t.threadId, { threadId: t.threadId, action: t.action, text: t.text });
+        if (!chosen.has(t.threadId)) continue;
+        merged.set(
+          t.threadId,
+          commit === null && t.action === 'fixed'
+            ? { threadId: t.threadId, action: 'declined', text: `reported fixed, but nothing was changed: ${t.text}` }
+            : { threadId: t.threadId, action: t.action, text: t.text },
+        );
       }
       if (n === 1) {
         for (const id of chosen) {
@@ -348,7 +412,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       const record: FixRound = {
         n, at, by, instruction, summary: value.summary, commit, gate: null, costUsd: roundCost, error: null,
       };
-      cf.rounds.push(record);
+      pushRound(record);
 
       if (commit !== null) {
         cf.headSha = commit;

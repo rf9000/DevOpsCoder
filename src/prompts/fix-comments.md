@@ -29,6 +29,8 @@ working directory.
 - **Do not weaken or delete tests** to make anything pass.
 - **Do not run `git add`, `git commit` or `git push`.** Edit files and stop;
   the pipeline commits your changes itself, with its own identity.
+- Never create or change anything under `.claude/`, nor `CLAUDE.md` or
+  `.mcp.json`, at any depth. Decline a thread that asks for it.
 - Do not touch files outside the working directory.
 - Do not re-architect or tidy code the threads did not mention.
 
