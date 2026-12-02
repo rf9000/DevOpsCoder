@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'fs';
+import { devNull } from 'os';
 import { resolve } from 'path';
 import { HeadMovedError } from '../suggestions/suggestion-git.ts';
 import type { AppConfig, WorktreeContext } from '../types/index.ts';
@@ -57,7 +58,7 @@ export interface PrFixGit {
   push(a: { path: string; sourceRefName: string; expectedRemoteSha: string }): Promise<void>;
   /** `git merge-base HEAD <targetSha>`. */
   mergeBase(path: string, targetSha: string): Promise<string>;
-  /** `git add -A`, then commit with the bot identity as author AND committer. Null (and no commit) when nothing is staged. */
+  /** `git add -A`, then commit with the bot identity as author AND committer, running no hooks (`--no-verify`, `core.hooksPath` at the null device). Null (and no commit) when nothing is staged. */
   commitAll(path: string, message: string): Promise<string | null>;
   /** `git reset --hard <sha>` then `git clean -fd`. Excluded (overlay) files survive: no `-x`. */
   resetHard(path: string, sha: string): Promise<void>;
@@ -368,11 +369,20 @@ export function createPrFixGit(deps: { config: AppConfig; logger?: Logger; gitLo
 
     async commitAll(path, message) {
       const identity = botIdentity();
+      // `add` runs no hook; a clean/smudge filter needs config the fixer cannot write.
       await runGit(['add', '-A'], path);
       const { exitCode } = await runGit(['diff', '--cached', '--quiet'], path, { allowExit: [1] });
       if (exitCode === 0) return null;
       const author = `${deps.config.botGitName} <${deps.config.botGitEmail}>`;
-      await runGit([...identity, 'commit', `--author=${author}`, '-m', message], path);
+      // No hooks: this commits what the fix-comments agent wrote, and a repo
+      // whose `core.hooksPath` is relative (`.githooks`) would run hook files
+      // that agent just wrote, with the PAT in the environment. `--no-verify`
+      // skips only pre-commit and commit-msg; pointing `core.hooksPath` at the
+      // null device covers the rest (prepare-commit-msg, post-commit, ...).
+      await runGit(
+        [...identity, '-c', `core.hooksPath=${devNull}`, 'commit', '--no-verify', `--author=${author}`, '-m', message],
+        path,
+      );
       return (await runGit(['rev-parse', 'HEAD'], path)).stdout.trim();
     },
 

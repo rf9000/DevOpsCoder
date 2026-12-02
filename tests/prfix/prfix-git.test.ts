@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout, spyOn } from 'bun:test';
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { devNull, tmpdir } from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { createPrFixGit } from '../../src/prfix/prfix-git.ts';
@@ -561,6 +561,53 @@ describe('commitAll', () => {
     expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
     expect((await runGit(['show', '--name-only', '--format=', 'HEAD'], wt.path)).trim()).toBe('Feature.al');
     expect(existsSync(join(wt.path, 'Banking Rulesets', '.cli-ruleset.json'))).toBe(true);
+  });
+
+  it('commitAll commits with --no-verify and core.hooksPath pointed at the null device', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    const realSpawn = Bun.spawn;
+    const argvs: string[][] = [];
+    const spy = spyOn(Bun, 'spawn').mockImplementation(((cmd: string[], opts: unknown) => {
+      argvs.push([...cmd]);
+      return (realSpawn as (c: string[], o: unknown) => unknown)(cmd, opts);
+    }) as unknown as typeof Bun.spawn);
+    try {
+      expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    const commit = argvs.find((a) => a.includes('commit'));
+    expect(commit).toBeDefined();
+    const at = commit!.indexOf('commit');
+    expect(commit!.slice(at)).toContain('--no-verify');
+    const before = commit!.slice(0, at);
+    const i = before.indexOf(`core.hooksPath=${devNull}`);
+    expect(i).toBeGreaterThan(0);
+    expect(before[i - 1]).toBe('-c');
+  });
+
+  it('commitAll runs no hook from a relative core.hooksPath the worktree can write', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    // The repo's own config names a relative hooks dir; the fixer writes hooks into it.
+    await runGit(['config', 'core.hooksPath', '.githooks'], targetRepoPath);
+    mkdirSync(join(wt.path, '.githooks'), { recursive: true });
+    const hooks = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'];
+    for (const h of hooks) {
+      writeFileSync(join(wt.path, '.githooks', h), `#!/bin/sh\necho ran > "hook-ran-${h}"\nexit 0\n`, 'utf-8');
+      chmodSync(join(wt.path, '.githooks', h), 0o755);
+    }
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
+    for (const h of hooks) expect(existsSync(join(wt.path, `hook-ran-${h}`))).toBe(false);
+
+    // Control: a plain commit in the same worktree does run them.
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited again\n', 'utf-8');
+    await runGit(['add', 'Feature.al'], wt.path);
+    await runGit(['commit', '-m', 'control'], wt.path);
+    expect(existsSync(join(wt.path, 'hook-ran-post-commit'))).toBe(true);
   });
 });
 

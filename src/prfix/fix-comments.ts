@@ -93,10 +93,15 @@ export const FIX_COMMENTS_DENIED_TOOLS = [
 
 const FIX_COMMENTS_TOOL_SET: ReadonlySet<string> = new Set(FIX_COMMENTS_TOOLS);
 
-/** The directories the fixer may read: the worktree, and the skills source tree when configured. */
+/** The directories the fixer may read: the worktree, and the wired skills tree when configured. */
 export interface FixCommentsRoots {
   worktree: string;
-  /** `config.skillsSourceDir`: what `skill-wiring` junctions into `.claude/skills`. */
+  /**
+   * `config.skillsSourceDir`. Only its `skills` sub-directory is readable:
+   * that is all `skill-wiring` junctions into `.claude/skills` (one junction
+   * per directory entry under it), and nothing else in the source tree is the
+   * fixer's business.
+   */
   skillsDir?: string;
 }
 
@@ -181,7 +186,8 @@ function judgePath(
  * - only `FIX_COMMENTS_TOOLS` are ever allowed (Bash, MCP tools and anything
  *   else the SDK might offer are refused whatever their input);
  * - `Read` / `Grep` / `Glob` stay inside the worktree or the skills source
- *   directory, with symlinks and junctions resolved, never under `.git`;
+ *   directory's `skills` sub-directory (what `skill-wiring` links in), with
+ *   symlinks and junctions resolved, never under `.git`;
  *   `Glob`'s pattern may be neither absolute nor contain `..`;
  * - `Edit` / `Write` targets must resolve inside the worktree itself (the
  *   fixer never writes skills). `createPathEscapeFilter` and the protected-path
@@ -195,7 +201,7 @@ export function fixCommentsToolDecision(
   if (!FIX_COMMENTS_TOOL_SET.has(toolName)) {
     return { behavior: 'deny', message: `${toolName} is not available to the fix-comments agent` };
   }
-  const readRoots = [roots.worktree, ...(roots.skillsDir ? [roots.skillsDir] : [])];
+  const readRoots = [roots.worktree, ...(roots.skillsDir ? [join(roots.skillsDir, 'skills')] : [])];
   const str = (key: string): string | undefined => (typeof input[key] === 'string' ? (input[key] as string) : undefined);
   switch (toolName) {
     case 'Read': {
@@ -444,13 +450,44 @@ export function isProtectedPath(p: string): boolean {
   return base !== undefined && PROTECTED_BASENAMES.has(base);
 }
 
-function createProtectedPathFilter(): CanUseToolFn {
+/**
+ * A segment Windows may resolve to another name, so a name check cannot see
+ * what it points at: an 8.3 short name (`~` then a digit: `GIT~1`,
+ * `CLAUDE~1.MD`), an NTFS stream or any other `:` (`.git::$DATA`), or a
+ * trailing dot or space, which Win32 strips (`.git.`, `.claude `). A leading
+ * drive letter (`C:`) is the only colon allowed; `.` and `..` segments are left
+ * to the rules that already judge them. Applied on every platform: such names
+ * have no legitimate place in the target repo.
+ */
+export function hasAliasSegment(p: string): boolean {
+  return p
+    .split(/[\\/]+/)
+    .filter((s) => s.length > 0)
+    .some((s, i) => {
+      if (s === '.' || s === '..') return false;
+      if (i === 0 && /^[A-Za-z]:$/.test(s)) return false;
+      return /~\d/.test(s) || s.includes(':') || /[. ]$/.test(s);
+    });
+}
+
+/**
+ * Edit/Write/NotebookEdit on a protected name, or through an alias segment.
+ * The alias rule judges the part below the worktree when the target is inside
+ * it, so a short name in the worktree's own location cannot refuse every write.
+ */
+function createProtectedPathFilter(worktree: string): CanUseToolFn {
+  const root = resolve(worktree);
   return async (toolName, input) => {
     if (toolName !== 'Edit' && toolName !== 'Write' && toolName !== 'NotebookEdit') return { behavior: 'allow' };
     for (const key of ['file_path', 'notebook_path']) {
       const v = input[key];
-      if (typeof v === 'string' && isProtectedPath(v)) {
+      if (typeof v !== 'string') continue;
+      if (isProtectedPath(v)) {
         return { behavior: 'deny', message: `${toolName} on a protected path is not allowed: ${v}` };
+      }
+      const rel = below(root, resolve(root, v));
+      if (hasAliasSegment(rel ?? v) || (!isAbsolute(v) && hasAliasSegment(v))) {
+        return { behavior: 'deny', message: `${toolName} on a path with a Windows alias segment is not allowed: ${v}` };
       }
     }
     return { behavior: 'allow' };
@@ -460,11 +497,13 @@ function createProtectedPathFilter(): CanUseToolFn {
 /**
  * The protected paths named by one `git status --porcelain -z` entry: `XY path`,
  * or a bare path (the old name that follows a rename entry). Both readings are
- * checked, so an odd entry cannot hide a path.
+ * checked, so an odd entry cannot hide a path. An alias segment counts as
+ * protected: the name it stands for is unknowable from the name.
  */
 function protectedEntryPaths(entry: string): string[] {
   const stripped = /^[ MADRCUT?!]{2} /.test(entry) ? entry.slice(3) : entry;
-  return isProtectedPath(stripped) || isProtectedPath(entry) ? [stripped] : [];
+  const hit = (p: string): boolean => isProtectedPath(p) || hasAliasSegment(p);
+  return hit(stripped) || hit(entry) ? [stripped] : [];
 }
 
 function oneLine(text: string): string {
@@ -549,7 +588,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       });
       const canUseTool = composeCanUseTool([
         createPathEscapeFilter(path),
-        createProtectedPathFilter(),
+        createProtectedPathFilter(path),
         createConfinementFilter({
           worktree: path,
           ...(prfix.app.skillsSourceDir ? { skillsDir: prfix.app.skillsSourceDir } : {}),

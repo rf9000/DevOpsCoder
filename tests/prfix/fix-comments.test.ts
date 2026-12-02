@@ -7,6 +7,7 @@ import {
   buildFixCommentsPrompt,
   createFixCommentsStage,
   fixCommentsToolDecision,
+  hasAliasSegment,
   isProtectedPath,
   type BuildFixCommentsPromptArgs,
 } from '../../src/prfix/fix-comments.ts';
@@ -525,6 +526,61 @@ describe('fix-comments pending, protected paths and honest results', () => {
     expect((await can('Write', { file_path: '/w/prfix-42/.claude/settings.json' })).behavior).toBe('deny');
     expect((await can('Edit', { file_path: '/w/prfix-42/.claude/settings.json' })).behavior).toBe('deny');
     expect((await can('Write', { file_path: '/w/prfix-42/src/a.al' })).behavior).toBe('allow');
+  });
+
+  const ALIAS_FORMS = [
+    'GIT~1/config',
+    'src/CLAUDE~1.MD',
+    '.claude~2/settings.json',
+    '.git::$DATA',
+    '.mcp.json::$DATA',
+    'src/a.al:stream',
+    '.git.',
+    '.git ',
+    '.claude./settings.json',
+    '.claude /settings.json',
+    'CLAUDE.md.',
+    'CLAUDE.md ',
+    '.mcp.json.',
+    'sub\\GIT~1\\config',
+    'C:\\w\\prfix-42\\.git.\\config',
+  ];
+
+  it('hasAliasSegment flags 8.3 short names, colons past a drive letter and trailing dots or spaces', () => {
+    for (const p of ALIAS_FORMS) expect(hasAliasSegment(p)).toBe(true);
+    for (const p of ['C:\\w\\prfix-42\\src\\a.al', 'src/a.al', './src/a.al', '/w/prfix-42/src/a.al', 'src/a~b.al', 'docs/v1.0/x.md']) {
+      expect(hasAliasSegment(p)).toBe(false);
+    }
+  });
+
+  it('canUseTool denies Write and Edit on alias segments and still allows a drive-letter path', async () => {
+    const r = fakeRunner();
+    await stage(fakeGit().git, r.runner).execute(makeState(), makeCtx());
+    const can = r.calls[0]!.canUseTool!;
+    for (const p of ALIAS_FORMS) {
+      expect((await can('Write', { file_path: p })).behavior).toBe('deny');
+      expect((await can('Edit', { file_path: `/w/prfix-42/${p.replace(/\\/g, '/')}` })).behavior).toBe('deny');
+    }
+    expect((await can('Write', { file_path: 'src/a.al' })).behavior).toBe('allow');
+    expect((await can('Edit', { file_path: '/w/prfix-42/src/a~b.al' })).behavior).toBe('allow');
+    // A drive letter is not an alias (only meaningful where the worktree has one).
+    if (process.platform === 'win32') {
+      expect((await can('Write', { file_path: 'C:\\w\\prfix-42\\src\\a.al' })).behavior).toBe('allow');
+    }
+  });
+
+  it('a changed path with an alias segment resets and fails the round without committing', async () => {
+    const g = fakeGit({ dirty: [' M src/a.al', '?? GIT~1/config'] });
+    await expect(stage(g.git, fakeRunner().runner).execute(makeState(), makeCtx())).rejects.toThrow(
+      'fix-comments changed a protected path',
+    );
+    expect(g.calls.commitAll).not.toHaveBeenCalled();
+
+    const g2 = fakeGit({ dirty: ['?? .claude./settings.json'] });
+    await expect(stage(g2.git, fakeRunner().runner).execute(makeState(), makeCtx())).rejects.toThrow(
+      'fix-comments changed a protected path',
+    );
+    expect(g2.calls.commitAll).not.toHaveBeenCalled();
   });
 
   it('a protected dirty path resets and fails the round without committing', async () => {
@@ -1054,6 +1110,17 @@ describe('fixCommentsToolDecision confinement', () => {
   it('Read through the skills junction into the skills source directory is allowed', () => {
     expect(decide('Read', { file_path: join(wt, '.claude', 'skills', 'deploy', 'SKILL.md') })).toBe('allow');
     expect(decide('Read', { file_path: join(skillsDir, 'skills', 'deploy', 'SKILL.md') })).toBe('allow');
+  });
+
+  it('only the wired `skills` sub-directory is readable, not the rest of the skills source directory', () => {
+    writeFileSync(join(skillsDir, 'secrets.json'), 'secret');
+    mkdirSync(join(skillsDir, 'agents'), { recursive: true });
+    writeFileSync(join(skillsDir, 'agents', 'x.md'), 'agent');
+    expect(decide('Read', { file_path: join(skillsDir, 'secrets.json') })).toBe('deny');
+    expect(decide('Read', { file_path: join(skillsDir, 'agents', 'x.md') })).toBe('deny');
+    expect(decide('Grep', { pattern: 'x', path: skillsDir })).toBe('deny');
+    expect(decide('Read', { file_path: join(skillsDir, 'skills', 'deploy', 'SKILL.md') })).toBe('allow');
+    expect(decide('Grep', { pattern: 'x', path: join(skillsDir, 'skills') })).toBe('allow');
   });
 
   it('the skills junction is denied when no skills directory is configured', () => {
