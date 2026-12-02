@@ -7,8 +7,9 @@ import type { AppConfig, DraftPrOutput, PipelineState } from '../../types/index.
 import type { GitLock } from '../../utils/git-lock.ts';
 import { createLogger, type Logger } from '../../utils/logger.ts';
 import { loadPrFixConfig, type PrFixConfig } from '../config.ts';
-import { approvePrFix, cleanupInterruptedPrFix, fixPr, rejectPrFix } from '../fix-pr.ts';
+import { approvePrFix, cleanupInterruptedPrFix, fixPr, rejectPrFix, retryPrFix } from '../fix-pr.ts';
 import { createPrFixRuntime, type PrFixRuntime } from '../runtime.ts';
+import { openThreads } from '../threads.ts';
 import { PrFixCatalog } from './catalog.ts';
 import { PrFixJobStore } from './store.ts';
 import { createPrFixWorker, type PrFixWorker } from './worker.ts';
@@ -105,17 +106,39 @@ export function createDashboardPrFixer(deps: DashboardPrFixerDeps): DashboardPrF
     unavailableReason,
     signInNeeded: () => deps.demoPortal?.status().needed === true,
     wiRunningForPr: (prId) => wiRunningForPr(deps.wiStore.listAll(), prId),
-    runJob: (pullRequestId, onProgress) => {
+    runJob: (pullRequestId, onProgress, opts) => {
       const rt = need();
+      const commentJob = (opts.threads?.length ?? 0) > 0;
       return fixPr({
         ...rt.deps,
-        stages: rt.pipeline({ keepEnv: false, holdBeforePush: true }),
+        stages: rt.pipeline({ keepEnv: false, holdBeforePush: true, commentJob }),
         pullRequestId,
         keepEnv: false,
         holdBeforePush: true,
         abortFlag: deps.abortFlag,
         onProgress,
+        ...(opts.threads?.length ? { threads: opts.threads, rebase: opts.rebase === true } : {}),
+        triggeredBy: opts.triggeredBy,
       });
+    },
+    retry: (pullRequestId, by, instruction, onProgress) => {
+      const rt = need();
+      return retryPrFix({
+        ...rt.deps,
+        stages: [],
+        roundStages: rt.roundStages(),
+        pullRequestId,
+        keepEnv: false,
+        abortFlag: deps.abortFlag,
+        by,
+        instruction,
+        onProgress,
+      });
+    },
+    listThreads: async (prId) => openThreads(await deps.ado.listPullRequestThreads(repo, prId)),
+    isHeld: (prId) => {
+      const state = runtime?.deps.store.load(prId);
+      return typeof state?.outputs.awaitingApprovalSince === 'string';
     },
     approve: (pullRequestId) => {
       const rt = need();

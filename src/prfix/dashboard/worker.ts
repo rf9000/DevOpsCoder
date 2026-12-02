@@ -1,8 +1,11 @@
 import type { ActivePullRequest } from '../../types/index.ts';
 import type { Logger } from '../../utils/logger.ts';
-import type { PrFixOutcome } from '../types.ts';
+import type { OpenThread } from '../threads.ts';
+import type { PrFixOutcome, ThreadChoice } from '../types.ts';
 import type { PrFixCatalog } from './catalog.ts';
 import type { ActiveJob, HistoryLine, PendingApproval, PrFixJobStore, QueueEntry } from './store.ts';
+
+type ProgressFn = (stage: string, detail: string | null) => void;
 
 export interface PrFixWorkerDeps {
   store: PrFixJobStore;
@@ -12,7 +15,17 @@ export interface PrFixWorkerDeps {
   unavailableReason: string | null;
   signInNeeded: () => boolean;
   wiRunningForPr: (prId: number) => boolean;
-  runJob: (prId: number, onProgress: (stage: string, detail: string | null) => void) => Promise<PrFixOutcome>;
+  runJob: (
+    prId: number,
+    onProgress: ProgressFn,
+    opts: { threads?: ThreadChoice[]; rebase?: boolean; triggeredBy: string },
+  ) => Promise<PrFixOutcome>;
+  /** Another round on a held comment job; resolves `awaiting-approval` when the job is held again. */
+  retry: (prId: number, by: string, instruction: string | null, onProgress: ProgressFn) => Promise<PrFixOutcome>;
+  /** The PR's open comment threads, for the dashboard's chooser. */
+  listThreads: (prId: number) => Promise<OpenThread[]>;
+  /** True while the PR's saved fix-pr state is still held for approval. */
+  isHeld: (prId: number) => boolean;
   approve: (prId: number) => Promise<PrFixOutcome>;
   reject: (prId: number) => Promise<PrFixOutcome>;
   cleanupInterrupted: (prId: number) => Promise<void>;
@@ -47,10 +60,13 @@ export interface PrFixStatusView {
 }
 
 export interface PrFixWorker {
-  enqueue(prId: number, user: string): WorkerResult;
+  enqueue(prId: number, user: string, opts?: { threads?: ThreadChoice[]; rebase?: boolean }): WorkerResult;
   unqueue(prId: number): WorkerResult;
   requestApprove(prId: number, user: string): WorkerResult;
   requestReject(prId: number, user: string): WorkerResult;
+  /** Another round on a held comment job, optionally with a fresh instruction. */
+  requestRetry(prId: number, user: string, instruction: string | null): WorkerResult;
+  threads(prId: number): Promise<{ ok: true; threads: OpenThread[] } | { ok: false; code: 404 | 502; error: string }>;
   status(): PrFixStatusView;
   /** Every finished job, newest first (`GET /stats`). */
   history(): HistoryLine[];
@@ -60,11 +76,13 @@ export interface PrFixWorker {
   idle(): Promise<void>;
 }
 
-/** An approve/reject waiting for the worker; runs ahead of queued jobs. */
+/** An approve/reject/retry waiting for the worker; runs ahead of queued jobs. */
 interface Decision {
-  kind: 'approve' | 'reject';
+  kind: 'approve' | 'reject' | 'retry';
   prId: number;
   user: string;
+  /** Retry only: the admin's note for the round. */
+  instruction?: string | null;
 }
 
 interface Phase {
@@ -130,7 +148,11 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     logger.info(`fix-pr: PR ${entry.prId} started (triggered by ${entry.queuedBy})`);
     let outcome: PrFixOutcome;
     try {
-      outcome = await deps.runJob(entry.prId, onProgress);
+      outcome = await deps.runJob(entry.prId, onProgress, {
+        ...(entry.threads ? { threads: entry.threads } : {}),
+        ...(entry.rebase !== undefined ? { rebase: entry.rebase } : {}),
+        triggeredBy: entry.queuedBy,
+      });
     } catch (err) {
       logger.error(`fix-pr: PR ${entry.prId} job threw`, err);
       outcome = failureOutcome(entry.prId, message(err));
@@ -170,17 +192,58 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     // writes leaves the item pending and re-approvable — recover() records the
     // interruption and its cleanup leaves a still-held state alone — rather
     // than a held state no pending item points at.
-    const job: ActiveJob = { prId: decision.prId, startedAt: iso(), triggeredBy: item.triggeredBy, title: item.title };
+    //
+    // A retry is the exception: the job stays held while the round runs (the
+    // item stays in pending.json, so the panel keeps showing it and a restart
+    // finds it), and the item is only replaced or removed when the round ends.
+    const retry = decision.kind === 'retry';
+    const job: ActiveJob = {
+      prId: decision.prId,
+      startedAt: iso(),
+      triggeredBy: item.triggeredBy,
+      title: item.title,
+      kind: decision.kind,
+    };
     store.setActive(job);
-    store.setPending(store.pending().filter((p) => p.prId !== decision.prId));
+    if (!retry) store.setPending(store.pending().filter((p) => p.prId !== decision.prId));
     logger.info(`fix-pr: PR ${decision.prId} ${decision.kind} by ${decision.user}`);
     let outcome: PrFixOutcome;
     try {
-      outcome = await (decision.kind === 'approve' ? deps.approve : deps.reject)(decision.prId);
+      outcome =
+        decision.kind === 'approve'
+          ? await deps.approve(decision.prId)
+          : retry
+            ? await deps.retry(decision.prId, decision.user, decision.instruction ?? null, onProgress)
+            : await deps.reject(decision.prId);
     } catch (err) {
       logger.error(`fix-pr: PR ${decision.prId} ${decision.kind} threw`, err);
+      // An approve or retry that throws without consuming the hold (the gate
+      // is not green, the PR moved on) must not orphan the held state: keep
+      // the item so the admin can still act on it.
+      if (decision.kind !== 'reject' && isHeld(decision.prId)) {
+        logger.warn(`fix-pr: PR ${decision.prId} ${decision.kind} failed but the job is still held: ${message(err)}`);
+        if (!retry) store.setPending([...store.pending(), item]);
+        return;
+      }
       outcome = failureOutcome(decision.prId, message(err));
     }
+    if (retry && outcome.status === 'awaiting-approval' && outcome.review) {
+      // Held again: one write swaps the item, with the approval TTL restarted.
+      const readyAt = deps.now();
+      const expiresAt = new Date(readyAt.getTime() + deps.ttlHours * 3_600_000);
+      store.setPending(
+        store.pending().map((p) =>
+          p.prId === decision.prId
+            ? { ...p, readyAt: readyAt.toISOString(), expiresAt: expiresAt.toISOString(), review: outcome.review as PendingApproval['review'] }
+            : p,
+        ),
+      );
+      logger.info(`fix-pr: PR ${decision.prId} retry ended ${outcome.status}`);
+      return;
+    }
+    // The item goes before the history line is written: a crash between the
+    // two leaves an interruption record (recover) rather than a duplicate.
+    if (retry) store.setPending(store.pending().filter((p) => p.prId !== decision.prId));
     store.appendHistory({
       at: iso(),
       prId: decision.prId,
@@ -188,9 +251,22 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
       triggeredBy: item.triggeredBy,
       durationMs: duration(job.startedAt),
       outcome,
-      ...(decision.kind === 'approve' ? { approvedBy: decision.user } : { rejectedBy: decision.user }),
+      ...(decision.kind === 'approve'
+        ? { approvedBy: decision.user }
+        : decision.kind === 'reject'
+          ? { rejectedBy: decision.user }
+          : {}),
     });
     logger.info(`fix-pr: PR ${decision.prId} ${decision.kind} ended ${outcome.status}`);
+  }
+
+  function isHeld(prId: number): boolean {
+    try {
+      return deps.isHeld(prId);
+    } catch (err) {
+      logger.error(`fix-pr: could not read the held state of PR ${prId}`, err);
+      return false;
+    }
   }
 
   async function run(action: () => Promise<void>): Promise<void> {
@@ -239,19 +315,27 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     inFlight = run(() => runQueuedJob(head));
   }
 
-  function requestDecision(kind: Decision['kind'], prId: number, user: string): WorkerResult {
+  function requestDecision(kind: Decision['kind'], prId: number, user: string, instruction?: string | null): WorkerResult {
+    const item = store.pending().find((p) => p.prId === prId);
+    if (!item) return { ok: false, code: 404, error: `PR ${prId} is not awaiting approval` };
+    if (kind === 'approve' && item.review.verdict === 'red') return { ok: false, code: 409, error: 'gate is red' };
+    if (kind === 'retry' && !item.review.threads?.length) {
+      return { ok: false, code: 409, error: 'nothing to fix: no threads were chosen' };
+    }
     const existing = decisions.find((d) => d.prId === prId);
     if (existing) return { ok: false, code: 409, error: `${existing.kind} already requested` };
-    if (!store.pending().some((p) => p.prId === prId)) {
-      return { ok: false, code: 404, error: `PR ${prId} is not awaiting approval` };
+    // A retry keeps its item pending while it runs, so a second action must not queue behind it.
+    if (runningPr === prId) return { ok: false, code: 409, error: 'already running' };
+    if (kind === 'retry' && deps.wiRunningForPr(prId)) {
+      return { ok: false, code: 409, error: 'a work item is running on this PR' };
     }
-    decisions.unshift({ kind, prId, user });
+    decisions.unshift({ kind, prId, user, ...(kind === 'retry' ? { instruction: instruction ?? null } : {}) });
     tick();
     return { ok: true };
   }
 
   return {
-    enqueue(prId, user) {
+    enqueue(prId, user, opts) {
       if (deps.unavailableReason !== null) return { ok: false, code: 409, error: deps.unavailableReason };
       if (catalog.at === null) {
         return { ok: false, code: 409, error: catalog.error ? `PR list not loaded yet: ${catalog.error}` : 'PR list not loaded yet' };
@@ -265,7 +349,16 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
       const pr = catalog.find(prId);
       if (!pr) return { ok: false, code: 409, error: `PR ${prId} is not an active PR` };
       if (deps.wiRunningForPr(prId)) return { ok: false, code: 409, error: 'a work item is running on this PR' };
-      store.setQueue([...queue, { prId, queuedBy: user, queuedAt: iso(), title: pr.title }]);
+      store.setQueue([
+        ...queue,
+        {
+          prId,
+          queuedBy: user,
+          queuedAt: iso(),
+          title: pr.title,
+          ...(opts?.threads?.length ? { threads: opts.threads, rebase: opts.rebase === true } : {}),
+        },
+      ]);
       tick();
       return { ok: true };
     },
@@ -279,6 +372,16 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
 
     requestApprove: (prId, user) => requestDecision('approve', prId, user),
     requestReject: (prId, user) => requestDecision('reject', prId, user),
+    requestRetry: (prId, user, instruction) => requestDecision('retry', prId, user, instruction),
+
+    async threads(prId) {
+      if (!catalog.find(prId)) return { ok: false, code: 404, error: `PR ${prId} is not an active PR` };
+      try {
+        return { ok: true, threads: await deps.listThreads(prId) };
+      } catch (err) {
+        return { ok: false, code: 502, error: message(err) };
+      }
+    },
 
     status() {
       const queue = store.queue();
@@ -315,6 +418,25 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     async recover() {
       const active = store.active();
       if (!active) return;
+      const held = active.kind === 'retry' ? store.pending().find((p) => p.prId === active.prId) : undefined;
+      if (held) {
+        // A retry's job is still held (its item never left pending.json): keep
+        // it, mark the head red since the round's result is unknown, and let
+        // the admin run again. No cleanup: that would delete the held state's
+        // environment and reserved IDs.
+        logger.warn(`fix-pr: PR ${active.prId} retry was interrupted by a restart; the job stays held (red)`);
+        store.setPending(
+          store
+            .pending()
+            .map((p) =>
+              p.prId === active.prId
+                ? { ...p, review: { ...p.review, verdict: 'red', failure: 'interrupted (container restarted); run again' } }
+                : p,
+            ),
+        );
+        store.setActive(null);
+        return;
+      }
       logger.warn(`fix-pr: PR ${active.prId} was interrupted by a restart; recording and cleaning up`);
       store.appendHistory({
         at: iso(),

@@ -32,6 +32,19 @@ describe('PrFixJobStore', () => {
     rmSync(join(dir, '..'), { recursive: true, force: true });
   });
 
+  test('a queue entry with threads round-trips', () => {
+    const store = new PrFixJobStore(dir);
+    const entry = {
+      prId: 1,
+      queuedBy: 'u',
+      queuedAt: 't',
+      threads: [{ threadId: 5, instruction: 'x' }, { threadId: 6 }],
+      rebase: true,
+    };
+    store.setQueue([entry]);
+    expect(new PrFixJobStore(dir).queue()).toEqual([entry]);
+  });
+
   test('empty store reads as empty', () => {
     const store = new PrFixJobStore(dir);
     expect(store.queue()).toEqual([]);

@@ -130,6 +130,8 @@ function fakeWorker(results: Partial<Record<'enqueue' | 'unqueue' | 'approve' | 
       calls.push(`reject ${prId} ${user}`);
       return results.reject ?? ok;
     },
+    requestRetry: () => ok,
+    threads: async () => ({ ok: true, threads: [] }),
     status: () => PRFIX_STATUS,
     history: () => history,
     recover: async () => {},

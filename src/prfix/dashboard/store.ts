@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PrFixOutcome, PrFixReview } from '../types.ts';
+import type { PrFixOutcome, PrFixReview, ThreadChoice } from '../types.ts';
 
 export interface QueueEntry {
   prId: number;
@@ -8,6 +8,10 @@ export interface QueueEntry {
   queuedAt: string;
   /** The PR's title from the catalog at queue time; used for the history line. */
   title?: string;
+  /** Comment job: the threads the admin chose; absent for a rebase-only job. */
+  threads?: ThreadChoice[];
+  /** With `threads`: rebase before fixing. */
+  rebase?: boolean;
 }
 
 export interface PendingApproval {
@@ -24,6 +28,8 @@ export interface ActiveJob {
   startedAt: string;
   triggeredBy: string;
   title: string;
+  /** Absent for a queued job and for markers written before decisions carried a kind. */
+  kind?: 'job' | 'approve' | 'reject' | 'retry';
 }
 
 export interface HistoryLine {

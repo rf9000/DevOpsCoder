@@ -6,6 +6,7 @@ import { PrFixCatalog } from '../../../src/prfix/dashboard/catalog.ts';
 import { PrFixJobStore } from '../../../src/prfix/dashboard/store.ts';
 import { createPrFixWorker, type PrFixWorker, type PrFixWorkerDeps } from '../../../src/prfix/dashboard/worker.ts';
 import type { PrFixOutcome, PrFixReview, PrFixStatus } from '../../../src/prfix/types.ts';
+import type { OpenThread } from '../../../src/prfix/threads.ts';
 import type { ActivePullRequest } from '../../../src/types/index.ts';
 
 function pr(id: number): ActivePullRequest {
@@ -55,6 +56,11 @@ interface Harness {
   clock: { now: Date };
   flags: { signIn: boolean; wiRunning: Set<number> };
   results: { approve: PrFixStatus; reject: PrFixStatus };
+  retries: Array<{ prId: number; by: string; instruction: string | null; resolve: (o: PrFixOutcome) => void }>;
+  runOpts: unknown[];
+  held: Set<number>;
+  threadList: { value: OpenThread[] | Error };
+  warns: string[];
 }
 
 let root: string;
@@ -74,6 +80,11 @@ async function harness(overrides: Partial<PrFixWorkerDeps> = {}, load = true): P
   const calls: string[] = [];
   const flags = { signIn: false, wiRunning: new Set<number>() };
   const results: { approve: PrFixStatus; reject: PrFixStatus } = { approve: 'rebased', reject: 'rejected' };
+  const retries: Harness['retries'] = [];
+  const runOpts: unknown[] = [];
+  const held = new Set<number>();
+  const threadList: Harness['threadList'] = { value: [] };
+  const warns: string[] = [];
   const worker = createPrFixWorker({
     store,
     catalog,
@@ -81,11 +92,22 @@ async function harness(overrides: Partial<PrFixWorkerDeps> = {}, load = true): P
     unavailableReason: null,
     signInNeeded: () => flags.signIn,
     wiRunningForPr: (id) => flags.wiRunning.has(id),
-    runJob: (prId, onProgress) =>
+    runJob: (prId, onProgress, opts) =>
       new Promise<PrFixOutcome>((resolve) => {
         calls.push(`job ${prId}`);
+        runOpts.push(opts);
         jobs.push({ prId, resolve, onProgress });
       }),
+    retry: (prId, by, instruction) =>
+      new Promise<PrFixOutcome>((resolve) => {
+        calls.push(`retry ${prId}`);
+        retries.push({ prId, by, instruction, resolve });
+      }),
+    listThreads: async () => {
+      if (threadList.value instanceof Error) throw threadList.value;
+      return threadList.value;
+    },
+    isHeld: (prId) => held.has(prId),
     approve: async (prId) => {
       calls.push(`approve ${prId}`);
       return outcome(prId, results.approve);
@@ -98,11 +120,11 @@ async function harness(overrides: Partial<PrFixWorkerDeps> = {}, load = true): P
       calls.push(`cleanup ${prId}`);
     },
     ttlHours: 24,
-    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    logger: { info: () => {}, warn: (m: string) => void warns.push(m), error: () => {} },
     now: () => clock.now,
     ...overrides,
   });
-  return { worker, store, catalog, jobs, calls, clock, flags, results };
+  return { worker, store, catalog, jobs, calls, clock, flags, results, retries, runOpts, held, threadList, warns };
 }
 
 /** Lets the microtasks a resolved fake job queued run to completion. */
@@ -529,5 +551,211 @@ describe('createPrFixWorker', () => {
     await settle(h);
     expect(h.worker.status().activeJob).toBeNull();
     expect(h.store.history()[0]?.durationMs).toBe(120_000);
+  });
+
+  describe('comment jobs', () => {
+    const commentReview = (verdict: 'green' | 'red') =>
+      ({ newHead: 'new', costUsd: 2, verdict, threads: [{ threadId: 5 }] }) as unknown as PrFixReview;
+
+    function hold(h: Harness, prId: number, r: PrFixReview, expiresAt = '2026-11-18T10:00:00.000Z'): void {
+      h.store.setPending([
+        ...h.store.pending(),
+        { prId, title: `PR ${prId}`, triggeredBy: 'u', readyAt: '2026-11-17T09:00:00.000Z', expiresAt, review: r },
+      ]);
+      h.held.add(prId);
+    }
+
+    test('enqueue stores thread choices and runJob receives them with the user', async () => {
+      const h = await harness();
+      h.flags.signIn = true;
+      expect(h.worker.enqueue(1, 'u', { threads: [{ threadId: 5, instruction: 'x' }], rebase: true })).toEqual({ ok: true });
+      expect(h.store.queue()[0]?.threads).toEqual([{ threadId: 5, instruction: 'x' }]);
+      expect(h.store.queue()[0]?.rebase).toBe(true);
+      h.flags.signIn = false;
+      h.worker.tick();
+      expect(h.runOpts).toEqual([{ threads: [{ threadId: 5, instruction: 'x' }], rebase: true, triggeredBy: 'u' }]);
+    });
+
+    test('a rebase-only enqueue passes no threads', async () => {
+      const h = await harness();
+      h.worker.enqueue(1, 'u');
+      expect(h.runOpts).toEqual([{ triggeredBy: 'u' }]);
+    });
+
+    test('requestApprove answers 409 for a red hold', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('red'));
+      expect(h.worker.requestApprove(1, 'boss')).toEqual({ ok: false, code: 409, error: 'gate is red' });
+      expect(h.worker.requestReject(1, 'boss')).toEqual({ ok: true });
+    });
+
+    test('requestRetry answers 404 when not pending', async () => {
+      const h = await harness();
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({ ok: false, code: 404, error: 'PR 1 is not awaiting approval' });
+    });
+
+    test('requestRetry answers 409 for a rebase-only hold', async () => {
+      const h = await harness();
+      hold(h, 1, review);
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({
+        ok: false,
+        code: 409,
+        error: 'nothing to fix: no threads were chosen',
+      });
+    });
+
+    test('requestRetry answers 409 when a decision is already requested', async () => {
+      const h = await harness();
+      h.flags.signIn = true; // keep the first decision waiting
+      hold(h, 1, commentReview('red'));
+      expect(h.worker.requestReject(1, 'boss')).toEqual({ ok: true });
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({ ok: false, code: 409, error: 'reject already requested' });
+    });
+
+    test('requestRetry answers 409 while a work item runs on the PR', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('red'));
+      h.flags.wiRunning.add(1);
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({
+        ok: false,
+        code: 409,
+        error: 'a work item is running on this PR',
+      });
+    });
+
+    test('a retry that holds again replaces the pending item and restarts its expiry', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('red'));
+      h.clock.now = new Date('2026-11-17T12:00:00Z');
+      expect(h.worker.requestRetry(1, 'boss', 'do it')).toEqual({ ok: true });
+      expect(h.calls).toEqual(['retry 1']);
+      expect(h.retries[0]).toMatchObject({ prId: 1, by: 'boss', instruction: 'do it' });
+      expect(h.store.active()?.kind).toBe('retry');
+      expect(h.store.pending()).toHaveLength(1); // still there during the round
+      expect(h.worker.status().prs.find((p) => p.id === 1)?.state).toBe('running');
+
+      h.clock.now = new Date('2026-11-17T13:00:00Z');
+      h.retries[0]?.resolve({ ...outcome(1, 'awaiting-approval'), review: commentReview('green') });
+      await settle(h);
+      const [item] = h.store.pending();
+      expect(item?.review.verdict).toBe('green');
+      expect(item?.readyAt).toBe('2026-11-17T13:00:00.000Z');
+      expect(item?.expiresAt).toBe('2026-11-18T13:00:00.000Z');
+      expect(item?.triggeredBy).toBe('u');
+      expect(h.store.history()).toEqual([]);
+      expect(h.worker.status().prs.find((p) => p.id === 1)?.state).toBe('awaiting-approval');
+      expect(h.store.active()).toBeNull();
+    });
+
+    test('a retry that ends head-moved removes the pending item and writes a history line', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('red'));
+      h.worker.requestRetry(1, 'boss', null);
+      h.retries[0]?.resolve(outcome(1, 'head-moved'));
+      await settle(h);
+      expect(h.store.pending()).toEqual([]);
+      expect(h.store.history()).toHaveLength(1);
+      expect(h.store.history()[0]?.outcome.status).toBe('head-moved');
+      expect(h.store.history()[0]?.triggeredBy).toBe('u');
+    });
+
+    test('a retry runs ahead of queued jobs and never beside one', async () => {
+      const h = await harness();
+      h.worker.enqueue(2, 'v');
+      h.worker.enqueue(3, 'w');
+      hold(h, 1, commentReview('red'));
+      expect(h.worker.requestRetry(1, 'boss', null)).toEqual({ ok: true });
+      expect(h.calls).toEqual(['job 2']); // one at a time: the retry waits
+      await finishJob(h, 0, 'rebased');
+      expect(h.calls).toEqual(['job 2', 'retry 1']); // ahead of job 3
+      h.retries[0]?.resolve({ ...outcome(1, 'awaiting-approval'), review: commentReview('red') });
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      await finishJob(h, 1, 'rebased');
+      expect(h.calls).toEqual(['job 2', 'retry 1', 'job 3']);
+    });
+
+    test('approve and reject mark the active job with their kind', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('green'));
+      h.flags.signIn = false;
+      const kinds: Array<string | undefined> = [];
+      const store = h.store;
+      const orig = store.setActive.bind(store);
+      store.setActive = (job) => {
+        if (job) kinds.push(job.kind);
+        orig(job);
+      };
+      h.worker.requestApprove(1, 'boss');
+      await settle(h);
+      expect(kinds).toEqual(['approve']);
+    });
+
+    test('an approve that throws on a still-held job keeps the pending item', async () => {
+      const h = await harness({
+        approve: async () => {
+          throw new Error('gate is not green');
+        },
+      });
+      hold(h, 1, commentReview('green'));
+      h.worker.requestApprove(1, 'boss');
+      await settle(h);
+      expect(h.store.pending().map((p) => p.prId)).toEqual([1]);
+      expect(h.store.history()).toEqual([]);
+      expect(h.store.active()).toBeNull();
+      expect(h.warns.some((w) => w.includes('gate is not green'))).toBe(true);
+    });
+
+    test('an approve that throws on a job that is no longer held writes a history line as before', async () => {
+      const h = await harness({
+        approve: async () => {
+          throw new Error('boom');
+        },
+      });
+      hold(h, 1, commentReview('green'));
+      h.held.delete(1);
+      h.worker.requestApprove(1, 'boss');
+      await settle(h);
+      expect(h.store.pending()).toEqual([]);
+      expect(h.store.history()[0]?.outcome.error).toBe('boom');
+    });
+
+    test('recover after an interrupted retry keeps the item pending and marks it red', async () => {
+      const h = await harness();
+      hold(h, 1, commentReview('green'));
+      h.store.setActive({ prId: 1, startedAt: '2026-11-17T09:30:00.000Z', triggeredBy: 'u', title: 'PR 1', kind: 'retry' });
+      await h.worker.recover();
+      expect(h.calls).toEqual([]);
+      expect(h.store.history()).toEqual([]);
+      expect(h.store.active()).toBeNull();
+      const [item] = h.store.pending();
+      expect(item?.review.verdict).toBe('red');
+      expect(item?.review.failure).toBe('interrupted (container restarted); run again');
+    });
+
+    test('recover after an interrupted retry whose item is gone behaves as before', async () => {
+      const h = await harness();
+      h.store.setActive({ prId: 1, startedAt: '2026-11-17T09:30:00.000Z', triggeredBy: 'u', title: 'PR 1', kind: 'retry' });
+      await h.worker.recover();
+      expect(h.calls).toEqual(['cleanup 1']);
+      expect(h.store.history()).toHaveLength(1);
+    });
+
+    test('threads answers 404 for a PR outside the catalog', async () => {
+      const h = await harness();
+      expect(await h.worker.threads(9)).toEqual({ ok: false, code: 404, error: 'PR 9 is not an active PR' });
+    });
+
+    test('threads answers 502 with the ADO error', async () => {
+      const h = await harness();
+      h.threadList.value = new Error('ADO answered 500');
+      expect(await h.worker.threads(1)).toEqual({ ok: false, code: 502, error: 'ADO answered 500' });
+    });
+
+    test('threads lists the open threads', async () => {
+      const h = await harness();
+      const t = { threadId: 5, file: null, line: null, status: 'active', firstCommentId: 1, comments: [] } as OpenThread;
+      h.threadList.value = [t];
+      expect(await h.worker.threads(1)).toEqual({ ok: true, threads: [t] });
+    });
   });
 });
