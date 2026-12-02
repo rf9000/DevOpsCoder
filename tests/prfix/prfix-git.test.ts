@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, setDefaultTimeout } from 'bun:test';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFile } from 'child_process';
@@ -509,6 +509,118 @@ describe('commitFiles', () => {
     const g = git();
     const wt = await g.createWorktree(args());
     await expect(g.commitFiles(wt.path, ['Feature.al'], 'noop')).rejects.toThrow('commitFiles: nothing to commit');
+  });
+});
+
+describe('mergeBase', () => {
+  it('mergeBase returns the fork point of a branch that is behind its target', async () => {
+    const mainTip = await advanceMain('Main.al', 'm\n');
+    const g = git();
+    const wt = await g.createWorktree(args());
+    const forkPoint = (await runGit(['rev-parse', `${head}~1`], wt.path)).trim();
+    expect(await g.mergeBase(wt.path, mainTip)).toBe(forkPoint);
+  });
+});
+
+describe('commitAll', () => {
+  it('commitAll commits edits, additions and deletions with the bot identity', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    writeFileSync(join(wt.path, 'Added.al'), 'added\n', 'utf-8');
+    rmSync(join(wt.path, 'Shared.al'));
+    const sha = await g.commitAll(wt.path, 'fix comments');
+    expect(sha).toBe((await runGit(['rev-parse', 'HEAD'], wt.path)).trim());
+    expect((await runGit(['log', '-1', '--format=%an|%ae|%cn|%ce', 'HEAD'], wt.path)).trim()).toBe(
+      `${BOT_NAME}|bot@example.com|${BOT_NAME}|bot@example.com`,
+    );
+    expect((await runGit(['show', '--name-status', '--format=', 'HEAD'], wt.path)).trim().split(/\r?\n/).sort()).toEqual([
+      'A\tAdded.al',
+      'D\tShared.al',
+      'M\tFeature.al',
+    ]);
+    expect(await g.dirtyPaths(wt.path)).toEqual([]);
+  });
+
+  it('commitAll returns null when the tree is clean', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    expect(await g.commitAll(wt.path, 'noop')).toBeNull();
+    expect((await runGit(['rev-parse', 'HEAD'], wt.path)).trim()).toBe(head);
+  });
+
+  it('commitAll does not commit a file listed in info/exclude', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    mkdirSync(join(wt.path, 'Banking Rulesets'), { recursive: true });
+    writeFileSync(join(wt.path, 'Banking Rulesets', '.cli-ruleset.json'), '{}', 'utf-8');
+    const exclude = (await runGit(['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], wt.path)).trim();
+    mkdirSync(join(exclude, '..'), { recursive: true });
+    appendFileSync(exclude, '\nBanking Rulesets/.cli-ruleset.json\n', 'utf-8');
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
+    expect((await runGit(['show', '--name-only', '--format=', 'HEAD'], wt.path)).trim()).toBe('Feature.al');
+    expect(existsSync(join(wt.path, 'Banking Rulesets', '.cli-ruleset.json'))).toBe(true);
+  });
+});
+
+describe('resetHard', () => {
+  it('resetHard drops a commit and untracked files but keeps an excluded file', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    const exclude = (await runGit(['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], wt.path)).trim();
+    mkdirSync(join(exclude, '..'), { recursive: true });
+    appendFileSync(exclude, '\nKept.json\n', 'utf-8');
+    writeFileSync(join(wt.path, 'Kept.json'), '{}', 'utf-8');
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    expect(await g.commitAll(wt.path, 'fix')).not.toBeNull();
+    writeFileSync(join(wt.path, 'Stray.al'), 'stray\n', 'utf-8');
+    await g.resetHard(wt.path, head);
+    expect((await runGit(['rev-parse', 'HEAD'], wt.path)).trim()).toBe(head);
+    expect(existsSync(join(wt.path, 'Stray.al'))).toBe(false);
+    expect(existsSync(join(wt.path, 'Kept.json'))).toBe(true);
+    expect(await g.dirtyPaths(wt.path)).toEqual([]);
+  });
+});
+
+describe('diff', () => {
+  it('diff is capped', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Big.al'), `${'x'.repeat(99)}\n`.repeat(300), 'utf-8');
+    const sha = await g.commitAll(wt.path, 'big');
+    expect(sha).not.toBeNull();
+    const text = await g.diff(wt.path, head, sha!);
+    expect(text).toStartWith('diff --git a/Big.al b/Big.al');
+    expect(text.length).toBe(20_000 + '\n… (truncated)'.length);
+    expect(text).toEndWith('\n… (truncated)');
+  });
+});
+
+describe('pushPlain', () => {
+  it('pushPlain fast-forwards the remote branch', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    const sha = await g.commitAll(wt.path, 'fix');
+    await g.pushPlain({ path: wt.path, sourceRefName: 'refs/heads/feat/x', expectedRemoteSha: head });
+    expect(await originSha('feat/x')).toBe(sha!);
+  });
+
+  it('pushPlain throws HeadMovedError when the remote moved, and never forces', async () => {
+    const g = git();
+    const wt = await g.createWorktree(args());
+    writeFileSync(join(wt.path, 'Feature.al'), 'edited\n', 'utf-8');
+    await g.commitAll(wt.path, 'fix');
+    const moved = await commitFile(dev, 'Late.al', 'late\n', 'late push');
+    await runGit(['push', 'origin', 'feat/x'], dev);
+    const err = await g
+      .pushPlain({ path: wt.path, sourceRefName: 'refs/heads/feat/x', expectedRemoteSha: head })
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(HeadMovedError);
+    expect((err as HeadMovedError).actual).toBe(moved);
+    // A forcing push would have overwritten the remote.
+    expect(await originSha('feat/x')).toBe(moved);
   });
 });
 

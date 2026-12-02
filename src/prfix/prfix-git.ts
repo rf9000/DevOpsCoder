@@ -55,6 +55,16 @@ export interface PrFixGit {
   /** Stage exactly `files` (`git add -- <files>`) and commit them with the bot identity as author AND committer; returns the new sha. Throws if nothing is staged. */
   commitFiles(path: string, files: string[], message: string): Promise<string>;
   push(a: { path: string; sourceRefName: string; expectedRemoteSha: string }): Promise<void>;
+  /** `git merge-base HEAD <targetSha>`. */
+  mergeBase(path: string, targetSha: string): Promise<string>;
+  /** `git add -A`, then commit with the bot identity as author AND committer. Null (and no commit) when nothing is staged. */
+  commitAll(path: string, message: string): Promise<string | null>;
+  /** `git reset --hard <sha>` then `git clean -fd`. Excluded (overlay) files survive: no `-x`. */
+  resetHard(path: string, sha: string): Promise<void>;
+  /** `git diff --no-color <from> <to>`, capped at DIFF_CAP_CHARS. */
+  diff(path: string, from: string, to: string): Promise<string>;
+  /** `git push origin HEAD:refs/heads/<source>` with NO force flag. A rejected push whose remote is not `expectedRemoteSha` throws HeadMovedError; any other rejection rethrows. */
+  pushPlain(a: { path: string; sourceRefName: string; expectedRemoteSha: string }): Promise<void>;
   /** `git range-diff --no-color <base> <oldHead> <newHead>`, capped at DIFF_CAP_CHARS. */
   rangeDiff(path: string, base: string, oldHead: string, newHead: string): Promise<string>;
   /** `git diff --no-color <from> <to> -- <file>`, capped at DIFF_CAP_CHARS. */
@@ -178,6 +188,25 @@ export function createPrFixGit(deps: { config: AppConfig; logger?: Logger; gitLo
     const commit = (await runGit(['rev-parse', 'REBASE_HEAD'], path)).stdout.trim();
     const subject = (await runGit(['log', '-1', '--format=%s', commit], path)).stdout.trim();
     return { kind: 'conflict', commit, subject, files };
+  }
+
+  /** Run a push; a rejection becomes HeadMovedError only when the remote really is not at `expectedRemoteSha`. */
+  async function pushRef(a: { path: string; sourceRefName: string; expectedRemoteSha: string }, pushArgs: string[]): Promise<void> {
+    const short = shortBranch(a.sourceRefName);
+    const target = `refs/heads/${short}`;
+    try {
+      await runGit([...buildGitAuthArgs(pat), ...pushArgs], a.path);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/stale info|rejected/i.test(msg)) throw err;
+      const ls = (await runGit([...buildGitAuthArgs(pat), 'ls-remote', 'origin', target], a.path)).stdout.trim();
+      const actual = ls.split(/\s+/)[0] ?? '';
+      // A hook decline or a branch-policy refusal also reads "rejected", but
+      // only a remote that actually moved is a lost lease.
+      if (actual === a.expectedRemoteSha) throw err;
+      deps.logger?.warn(`fix-pr: push to ${short} rejected; remote is at ${actual || '(gone)'}, expected ${a.expectedRemoteSha}`);
+      throw new HeadMovedError(short, a.expectedRemoteSha, actual);
+    }
   }
 
   return {
@@ -329,24 +358,37 @@ export function createPrFixGit(deps: { config: AppConfig; logger?: Logger; gitLo
     },
 
     async push(a) {
-      const short = shortBranch(a.sourceRefName);
-      const target = `refs/heads/${short}`;
-      try {
-        await runGit(
-          [...buildGitAuthArgs(pat), 'push', `--force-with-lease=${target}:${a.expectedRemoteSha}`, 'origin', `HEAD:${target}`],
-          a.path,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!/stale info|rejected/i.test(msg)) throw err;
-        const ls = (await runGit([...buildGitAuthArgs(pat), 'ls-remote', 'origin', target], a.path)).stdout.trim();
-        const actual = ls.split(/\s+/)[0] ?? '';
-        // A hook decline or a branch-policy refusal also reads "rejected", but
-        // only a remote that actually moved is a lost lease.
-        if (actual === a.expectedRemoteSha) throw err;
-        deps.logger?.warn(`fix-pr: push to ${short} rejected; remote is at ${actual || '(gone)'}, expected ${a.expectedRemoteSha}`);
-        throw new HeadMovedError(short, a.expectedRemoteSha, actual);
-      }
+      const target = `refs/heads/${shortBranch(a.sourceRefName)}`;
+      await pushRef(a, ['push', `--force-with-lease=${target}:${a.expectedRemoteSha}`, 'origin', `HEAD:${target}`]);
+    },
+
+    async mergeBase(path, targetSha) {
+      return (await runGit(['merge-base', 'HEAD', targetSha], path)).stdout.trim();
+    },
+
+    async commitAll(path, message) {
+      const identity = botIdentity();
+      await runGit(['add', '-A'], path);
+      const { exitCode } = await runGit(['diff', '--cached', '--quiet'], path, { allowExit: [1] });
+      if (exitCode === 0) return null;
+      const author = `${deps.config.botGitName} <${deps.config.botGitEmail}>`;
+      await runGit([...identity, 'commit', `--author=${author}`, '-m', message], path);
+      return (await runGit(['rev-parse', 'HEAD'], path)).stdout.trim();
+    },
+
+    async resetHard(path, sha) {
+      await runGit(['reset', '--hard', sha], path);
+      // No -x: overlay files live in info/exclude and must survive.
+      await runGit(['clean', '-fd'], path);
+    },
+
+    async diff(path, from, to) {
+      return capDiff((await runGit(['diff', '--no-color', from, to], path)).stdout);
+    },
+
+    async pushPlain(a) {
+      // Deliberately no force flag of any kind: a non-fast-forward is rejected.
+      await pushRef(a, ['push', 'origin', `HEAD:refs/heads/${shortBranch(a.sourceRefName)}`]);
     },
 
     async rangeDiff(path, base, oldHead, newHead) {
