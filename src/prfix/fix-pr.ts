@@ -17,22 +17,29 @@ import { redactPat } from '../utils/git-auth.ts';
 import type { Logger } from '../utils/logger.ts';
 import type { CollisionGroup } from './al-objects.ts';
 import type { PrFixConfig } from './config.ts';
-import { AL_ERROR_LINE, renderFailureComment } from './comment.ts';
+import { renderFailureComment } from './comment.ts';
+import { alErrorLines, gateSummary } from './gate.ts';
 import { createNinjaClient, type NinjaClient } from './ninja.ts';
 import type { PrFixGit } from './prfix-git.ts';
+import { buildReview } from './review.ts';
 import {
   ConflictCapError,
   IdCollisionError,
   finalHeadSha,
+  isCommentJob,
   MergeCommitsError,
+  NoChangesError,
   PrUpToDateError,
+  RoundAbandonedError,
   UnresolvedConflictError,
+  type CommentFixOutput,
+  type GateSummary,
   type PrFixInput,
   type PrFixOutcome,
-  type PrFixReview,
   type PrFixStatus,
   type RebaseOutput,
   type RenumberOutput,
+  type ThreadChoice,
 } from './types.ts';
 
 export interface FixPrDeps {
@@ -62,6 +69,12 @@ export interface FixPrDeps {
    */
   holdBeforePush?: boolean;
   onProgress?: RunPipelineOptions['onProgress'];
+  /** Comment threads to fix (dashboard only); absent or empty for a rebase-only job. */
+  threads?: ThreadChoice[];
+  /** With `threads`: rebase before fixing ("Rebase first"). */
+  rebase?: boolean;
+  /** Who queued the job: round 1's `by`. */
+  triggeredBy?: string;
 }
 
 /** A fresh, lazily connecting Ninja client per call, from the fix-pr config. */
@@ -75,70 +88,12 @@ export function ninjaFactoryFor(prfix: PrFixConfig): () => NinjaClient {
     });
 }
 
-/**
- * The compiler's and analyzers' error lines from the failed deploy rows, for a reader who
- * has only the outcome or the PR comment. alc usually prints project-relative
- * paths (`Feature Management\PontoFeature.Codeunit.al(1,10): error AL0264: ...`),
- * which are kept as they are. An absolute path loses its leading worktree root
- * (`worktreePath`) and, when the row carries a `projectPath`, the app directory
- * after it. A row's `app` is the app's *name*, never a path, so it is not used.
- * De-duplicated (alc repeats a diagnostic per compile pass) and capped at `max`.
- */
-export function alErrorLines(
-  verification: VerificationOutput | undefined,
-  max = 10,
-  worktreePath?: string,
-): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const row of verification?.deploy ?? []) {
-    if (!(row.compiled === false || row.published === false) || !row.error) continue;
-    // `projectPath` is a passthrough field of the CLI's deploy row, not typed.
-    const projectPath = (row as unknown as Record<string, unknown>).projectPath;
-    const prefixes = pathPrefixes(worktreePath, typeof projectPath === 'string' ? projectPath : undefined);
-    for (const raw of row.error.split(/\r?\n/)) {
-      if (!AL_ERROR_LINE.test(raw)) continue;
-      const line = stripPrefix(raw.trim(), prefixes);
-      if (seen.has(line)) continue;
-      seen.add(line);
-      out.push(line);
-      if (out.length >= max) return out;
-    }
-  }
-  return out;
-}
-
-const isAbsolutePath = (p: string): boolean => /^(?:[A-Za-z]:[\\/]|[\\/])/.test(p);
-const trimSeparators = (p: string): string => p.replace(/[\\/]+$/, '');
-
-/** Most specific first: the app's own directory, then the worktree root. */
-function pathPrefixes(worktreePath: string | undefined, projectPath: string | undefined): string[] {
-  const out: string[] = [];
-  const root = worktreePath ? trimSeparators(worktreePath) : undefined;
-  if (projectPath) {
-    const project = trimSeparators(projectPath);
-    if (isAbsolutePath(project)) out.push(project);
-    else if (root && project !== '' && project !== '.') out.push(`${root}/${project.replace(/^\.[\\/]/, '')}`);
-  }
-  if (root) out.push(root);
-  return out.filter((p) => p !== '');
-}
-
-/** Same path with `\` and `/` interchangeable and case ignored (length-preserving). */
-const comparable = (p: string): string => p.replace(/\\/g, '/').toLowerCase();
-
-function stripPrefix(line: string, prefixes: string[]): string {
-  if (!isAbsolutePath(line)) return line;
-  const l = comparable(line);
-  for (const p of prefixes) {
-    const c = comparable(p);
-    if (l.startsWith(`${c}/`)) return line.slice(p.length + 1);
-  }
-  return line;
-}
+/** Moved to `gate.ts`; re-exported for existing importers. */
+export { alErrorLines };
 
 function statusOf(err: unknown): PrFixStatus {
   if (err instanceof PrUpToDateError) return 'up-to-date';
+  if (err instanceof NoChangesError) return 'no-changes';
   if (err instanceof IdCollisionError) return 'id-collision';
   if (err instanceof HeadMovedError) return 'head-moved';
   if (err instanceof ConflictCapError) return 'conflict-cap';
@@ -170,14 +125,103 @@ function messageOf(err: unknown): string {
  * createWorktree replaces it.
  *
  * With `holdBeforePush`, a green run ends `awaiting-approval` instead (see
- * `concludeRun`); every other ending is the same as without it.
+ * `concludeRun`); every other ending is the same as without it. A comment job
+ * (`threads`) in hold mode also holds on a red gate after its fix commit, after
+ * at most `prfix.commentFixAttempts` automatic rounds (see `endCommentRun`).
  */
 export async function fixPr(deps: FixPrDeps): Promise<PrFixOutcome> {
   const { pullRequestId } = deps;
   const now = deps.now ?? (() => new Date());
   const state = createInitialState(pullRequestId, `pr-${pullRequestId}`, now());
-  state.outputs.prFixInput = { pullRequestId, repository: deps.prfix.app.repositoryName };
+  const input: Pick<PrFixInput, 'pullRequestId' | 'repository' | 'threads' | 'rebase'> = {
+    pullRequestId,
+    repository: deps.prfix.app.repositoryName,
+  };
+  if (deps.threads && deps.threads.length > 0) {
+    input.threads = deps.threads;
+    if (deps.rebase !== undefined) input.rebase = deps.rebase;
+  }
+  state.outputs.prFixInput = input;
+  // fix-comments reads round 1's user from here: commentFix does not exist until intake.
+  state.outputs.prFixTriggeredBy = deps.triggeredBy ?? 'unknown';
   return concludeRun(deps, state, deps.stages, deps.holdBeforePush === true);
+}
+
+/**
+ * "Fix and run again" on a held comment job: one fixer call (or, after an
+ * environment fault with no instruction, none) and one gate run, then held
+ * again. Refused, with the job still held, when the banked cost is over the
+ * cap. A PR that moved or is no longer active ends the job; anything else
+ * (an abandoned round, a failed or cancelled round) leaves it held on its
+ * previous verdict. `AWAITING_APPROVAL_KEY` stays set for the whole round, so
+ * a restart mid-round finds the job still held.
+ */
+export async function retryPrFix(
+  deps: FixPrDeps & { roundStages: Stage[]; by: string; instruction: string | null },
+): Promise<PrFixOutcome> {
+  const state = loadHeld(deps);
+  if (!isCommentJob(state.outputs)) throw new Error(`PR ${deps.pullRequestId} has no chosen threads; nothing to fix`);
+  const cf = state.outputs.commentFix as CommentFixOutput;
+  const now = deps.now ?? (() => new Date());
+  const { by, instruction } = deps;
+  const cap = deps.prfix.app.maxCostUsdPerWi;
+  const total = (state.outputs.cost as PipelineCostInfo | undefined)?.total ?? 0;
+  if (total > cap) {
+    cf.rounds.push({
+      n: cf.rounds.length + 1,
+      at: now().toISOString(),
+      by,
+      instruction,
+      summary: null,
+      commit: null,
+      gate: null,
+      costUsd: 0,
+      error: `cost cap reached ($${total.toFixed(2)} of $${cap.toFixed(2)})`,
+    });
+    deps.store.save(state);
+    deps.logger.warn(`fix-pr: PR ${deps.pullRequestId} round refused: cost cap reached`);
+    const outcome = await commentHoldOutcome(deps, state);
+    if (outcome.status === 'awaiting-approval') await persistHold(deps, state);
+    return outcome;
+  }
+
+  const wt = state.outputs.worktree as WorktreeContext;
+  await deps.git.resetHard(wt.path, cf.headSha);
+  cf.pending = { by, instruction };
+  clearRunMarks(state);
+  state.currentStage = 'fix-comments';
+  deps.store.save(state);
+  const precheck = async (): Promise<void> => {
+    await checkBeforeRound(deps, state.outputs);
+    // env-provision may recreate the environment a green hold deleted, and a
+    // later green hold must be able to delete it again. Only past the check:
+    // a refused round must not try to delete an environment that is gone.
+    delete state.outputs[ENV_DELETED_KEY];
+  };
+  return concludeRun(deps, state, deps.roundStages, true, precheck, true);
+}
+
+/**
+ * What a round re-checks before it spends anything: the PR is still active
+ * (an error ending, as for approve) and its remote head is still the head read
+ * at intake (`HeadMovedError`, ending `head-moved`): a developer push is never
+ * built on or overwritten.
+ */
+async function checkBeforeRound(deps: FixPrDeps, outputs: Record<string, unknown>): Promise<void> {
+  const cf = outputs.commentFix as CommentFixOutput;
+  const input = outputs.prFixInput as Partial<PrFixInput> | undefined;
+  const pr = await deps.ado.getPullRequest(input?.repository ?? deps.prfix.app.repositoryName, deps.pullRequestId);
+  if (pr.status !== 'active') throw new Error(`PR ${deps.pullRequestId} is ${pr.status}; not fixed`);
+  if (pr.headCommit !== cf.startHead) {
+    throw new HeadMovedError(pr.sourceRefName.replace(/^refs\/heads\//, ''), cf.startHead, pr.headCommit);
+  }
+}
+
+/** A re-entered run starts clean, as approve does. */
+function clearRunMarks(state: PipelineState): void {
+  delete state.terminalError;
+  delete state.cancelled;
+  delete state.completedAt;
 }
 
 /** Marks a state held by `fixPr` in hold mode; approve and reject accept only such a state. */
@@ -194,13 +238,19 @@ function loadHeld(deps: FixPrDeps): PipelineState {
 }
 
 /**
- * Runs `push-rebased` then `pr-comment` (`finishStages`) from the state a
- * hold saved. The push leases on the saved `rebase.preRebaseSha` — the head
- * read before the rebase — so a developer push since then ends `head-moved`.
- * The ending (comment, ID release, cleanup) follows the same rules as `fixPr`.
+ * Runs `push-rebased`, `pr-comment` and `reply-threads` (`finishStages`) from
+ * the state a hold saved. The push leases on the saved `rebase.preRebaseSha` —
+ * the head read before the rebase — or, without a rebase, is a plain push that
+ * the remote refuses when the PR head moved; either way a developer push since
+ * then ends `head-moved`. A comment job held red is refused before anything is
+ * consumed, so it stays held. The ending (comment, ID release, cleanup)
+ * follows the same rules as `fixPr`.
  */
 export async function approvePrFix(deps: FixPrDeps & { finishStages: Stage[] }): Promise<PrFixOutcome> {
   const state = loadHeld(deps);
+  if (isCommentJob(state.outputs) && (state.outputs.commentFix as CommentFixOutput).verdict !== 'green') {
+    throw new Error(`PR ${deps.pullRequestId}: the gate is not green; not pushed`);
+  }
   // A held result is approved once: whatever happens next consumes it.
   delete state.outputs[AWAITING_APPROVAL_KEY];
   state.currentStage = 'push-rebased';
@@ -289,8 +339,9 @@ function buildOutcome(
   const input = outputs.prFixInput as Partial<PrFixInput>;
   const rebase = outputs.rebase as RebaseOutput | undefined;
   const renumber = outputs.renumber as RenumberOutput | undefined;
+  const cf = outputs.commentFix as CommentFixOutput | undefined;
   return {
-    ok: status === 'rebased' || status === 'up-to-date' || status === 'awaiting-approval',
+    ok: OK_STATUSES.has(status),
     status,
     pullRequestId,
     oldHead: input.pr?.headCommit ?? null,
@@ -299,7 +350,21 @@ function buildOutcome(
     renumbered: renumber?.renumbered ?? [],
     costUsd: (outputs.cost as PipelineCostInfo | undefined)?.total ?? 0,
     error,
+    ...(cf ? { threads: cf.results, dropped: cf.dropped } : {}),
   };
+}
+
+const OK_STATUSES: ReadonlySet<PrFixStatus> = new Set<PrFixStatus>([
+  'rebased',
+  'up-to-date',
+  'awaiting-approval',
+  'comments-fixed',
+  'no-changes',
+]);
+
+/** A pushed branch: rebased, or (a comment job without a rebase) the fix added on top. */
+function pushedStatus(outputs: Record<string, unknown>): PrFixStatus {
+  return outputs.rebase ? 'rebased' : 'comments-fixed';
 }
 
 /** A failed `concludeRun` precheck: its message is the outcome's error, with no stage prefix. */
@@ -308,10 +373,15 @@ class PrecheckError extends Error {}
 /**
  * Runs `stages` on `state` and turns the end state into the outcome, then
  * posts the failure comment and cleans up — the one place these rules live
- * for `fixPr` and `approvePrFix`. With `hold`, a green run that pushed nothing
- * ends `awaiting-approval` with a review: the environment is deleted (unless
- * keepEnv), the IDs and worktree stay, and the state is saved for approval.
- * `precheck` runs before the stages; what it throws is the outcome's error as is.
+ * for `fixPr`, `approvePrFix` and `retryPrFix`. With `hold`, a green run that
+ * pushed nothing ends `awaiting-approval` with a review: the environment is
+ * deleted (unless keepEnv), the IDs and worktree stay, and the state is saved
+ * for approval. A comment job in hold mode ends through `endCommentRun`, which
+ * may also hold red and may run one automatic round (`retry` false only).
+ * `precheck` runs before the stages; what it throws is the outcome's error as
+ * is, except a `HeadMovedError`, which keeps its status. A terminal ending
+ * reached from a held state (a retry) first drops the hold marker, so a dead
+ * job is never loadable as held.
  */
 async function concludeRun(
   deps: FixPrDeps,
@@ -319,128 +389,259 @@ async function concludeRun(
   stages: Stage[],
   hold: boolean,
   precheck?: () => Promise<void>,
+  retry = false,
 ): Promise<PrFixOutcome> {
-  const { logger, pullRequestId } = deps;
-  const config = deps.prfix.app;
-  const now = deps.now ?? (() => new Date());
-  const build = (status: PrFixStatus, error: string | null): PrFixOutcome =>
-    buildOutcome(pullRequestId, state.outputs, status, error);
-
   let outcome: PrFixOutcome;
   let collisions: CollisionGroup[] | undefined;
-  try {
-    try {
-      await precheck?.();
-    } catch (err) {
-      throw new PrecheckError(messageOf(err));
+  // True once a gate has judged a fix commit in this call (always, in a retry).
+  let inRound = retry;
+  let check = precheck;
+  for (;;) {
+    const run = await runOnce(deps, state, stages, check);
+    check = undefined;
+    if (hold && !run.precheckFailed && state.outputs.pushed !== true && isCommentJob(state.outputs)) {
+      const ended = await endCommentRun(deps, state, run.err, { retry, inRound });
+      if (ended === 'again') {
+        inRound = true;
+        continue;
+      }
+      if (ended) {
+        outcome = ended;
+        break;
+      }
     }
-    await runPipeline({
-      stages,
-      state,
-      context: {
-        config,
-        logger,
-        abortFlag: deps.abortFlag ?? { aborted: false },
-        signal: new AbortController().signal,
-        now,
-      },
-      store: deps.store,
-      ...(deps.onProgress ? { onProgress: deps.onProgress } : {}),
-    });
-    if (state.cancelled && state.outputs.pushed === true) {
-      logger.warn(`fix-pr: cancelled after the rebased branch was pushed; reporting PR ${pullRequestId} as rebased`);
-      outcome = build('rebased', null);
-    } else if (state.cancelled) {
-      outcome = build('cancelled', 'cancelled');
-    } else if (hold && state.outputs.pushed !== true) {
-      outcome = { ...build('awaiting-approval', null), review: await buildReview(deps, state.outputs) };
-    } else {
-      outcome = build('rebased', null);
-    }
-  } catch (err) {
-    const status = statusOf(err);
-    if (err instanceof IdCollisionError) collisions = err.groups;
-    let text = messageOf(err);
-    if (status === 'verification-failed') {
-      // Otherwise the cause is visible only in the state file.
-      const al = alErrorLines(
-        state.outputs.verification as VerificationOutput | undefined,
-        undefined,
-        (state.outputs.worktree as WorktreeContext | undefined)?.path,
-      );
-      if (al.length > 0) text = `${text}\n${al.join('\n')}`;
-    }
-    const message = redactPat(text, config.pat);
-    if (state.outputs.pushed === true) {
-      const stage = state.terminalError?.stage ?? 'fix-pr';
-      logger.warn(`fix-pr: ${stage} failed after the rebased branch was pushed; reporting PR ${pullRequestId} as rebased :: ${message}`);
-      outcome = build('rebased', null);
-    } else if (status === 'up-to-date') {
-      outcome = build(status, null);
-    } else if (err instanceof PrecheckError) {
-      logger.warn(`fix-pr: ${message}`);
-      outcome = build('error', message);
-    } else if (status === 'error') {
-      const stage = state.terminalError?.stage ?? 'fix-pr';
-      outcome = build(status, `${stage}: ${message}`);
-    } else {
-      outcome = build(status, message);
-    }
+    ({ outcome, collisions } = await plainOutcome(deps, state, run.err, hold));
+    break;
   }
 
   if (outcome.status === 'awaiting-approval') {
-    if (await deleteEnvironment(deps, state.outputs)) state.outputs[ENV_DELETED_KEY] = now().toISOString();
-    state.outputs[AWAITING_APPROVAL_KEY] = now().toISOString();
-    deps.store.save(state);
-    logger.info(`fix-pr: PR ${pullRequestId} awaits approval; keeping worktree and reserved IDs`);
+    await persistHold(deps, state);
     return outcome;
+  }
+  if (typeof state.outputs[AWAITING_APPROVAL_KEY] === 'string') {
+    delete state.outputs[AWAITING_APPROVAL_KEY];
+    deps.store.save(state);
   }
   await postFailureComment(deps, state.outputs.prFixInput as Partial<PrFixInput>, outcome, collisions);
   await cleanUp(deps, state.outputs, outcome);
   return outcome;
 }
 
-/**
- * What the approver sees. Throws when the green run left no rebase or
- * worktree to review (the caller reports that as an error); a failing diff
- * call only puts `(diff unavailable: ...)` in that field.
- */
-async function buildReview(deps: FixPrDeps, outputs: Record<string, unknown>): Promise<PrFixReview> {
-  const input = outputs.prFixInput as Partial<PrFixInput>;
-  const rebase = outputs.rebase as RebaseOutput | undefined;
-  const wt = outputs.worktree as WorktreeContext | undefined;
-  if (!input.pr || !rebase || !wt) throw new Error('hold: the run left no rebase to review');
-  const newHead = finalHeadSha(outputs) ?? rebase.newHeadSha;
-  const diff = async (run: () => Promise<string>): Promise<string> => {
+/** The precheck (if any), then the pipeline from `state.currentStage`. Never throws. */
+async function runOnce(
+  deps: FixPrDeps,
+  state: PipelineState,
+  stages: Stage[],
+  precheck: (() => Promise<void>) | undefined,
+): Promise<{ err: unknown; precheckFailed: boolean }> {
+  if (precheck) {
     try {
-      return await run();
+      await precheck();
     } catch (err) {
-      return `(diff unavailable: ${redactPat(messageOf(err), deps.prfix.app.pat)})`;
+      return { err: err instanceof HeadMovedError ? err : new PrecheckError(messageOf(err)), precheckFailed: true };
     }
-  };
-  const conflicts: PrFixReview['conflicts'] = [];
-  for (const c of rebase.conflicts) {
-    const diffs: { path: string; diff: string }[] = [];
-    for (const file of c.files) {
-      diffs.push({ path: file, diff: await diff(() => deps.git.fileDiff(wt.path, rebase.preRebaseSha, newHead, file)) });
-    }
-    conflicts.push({ ...c, diffs });
   }
-  const verification = outputs.verification as VerificationOutput | undefined;
-  return {
-    preRebaseSha: rebase.preRebaseSha,
-    targetSha: rebase.targetSha,
-    targetRefName: input.pr.targetRefName,
-    newHead,
-    commitsReplayed: rebase.commitsReplayed,
-    conflicts,
-    renumbered: (outputs.renumber as RenumberOutput | undefined)?.renumbered ?? [],
-    tests: verification
-      ? { passed: verification.passed, codeunits: new Set(verification.testRuns.map((r) => r.codeunitId)).size }
-      : null,
-    rangeDiff: await diff(() => deps.git.rangeDiff(wt.path, rebase.targetSha, rebase.preRebaseSha, newHead)),
-    costUsd: (outputs.cost as PipelineCostInfo | undefined)?.total ?? 0,
-  };
+  try {
+    await runPipeline({
+      stages,
+      state,
+      context: {
+        config: deps.prfix.app,
+        logger: deps.logger,
+        abortFlag: deps.abortFlag ?? { aborted: false },
+        signal: new AbortController().signal,
+        now: deps.now ?? (() => new Date()),
+      },
+      store: deps.store,
+      ...(deps.onProgress ? { onProgress: deps.onProgress } : {}),
+    });
+    return { err: null, precheckFailed: false };
+  } catch (err) {
+    return { err, precheckFailed: false };
+  }
+}
+
+/** The outcome of a run that is not a held comment job: exactly fix-pr's rules before comment jobs existed. */
+async function plainOutcome(
+  deps: FixPrDeps,
+  state: PipelineState,
+  runErr: unknown,
+  hold: boolean,
+): Promise<{ outcome: PrFixOutcome; collisions?: CollisionGroup[] }> {
+  const { logger, pullRequestId } = deps;
+  const build = (status: PrFixStatus, error: string | null): PrFixOutcome =>
+    buildOutcome(pullRequestId, state.outputs, status, error);
+  let err = runErr;
+  if (err === null) {
+    if (state.cancelled && state.outputs.pushed === true) {
+      logger.warn(`fix-pr: cancelled after the rebased branch was pushed; reporting PR ${pullRequestId} as ${pushedStatus(state.outputs)}`);
+      return { outcome: build(pushedStatus(state.outputs), null) };
+    }
+    if (state.cancelled) return { outcome: build('cancelled', 'cancelled') };
+    if (!hold || state.outputs.pushed === true) return { outcome: build(pushedStatus(state.outputs), null) };
+    try {
+      const review = await buildReview(deps.git, deps.prfix.app.pat, state.outputs);
+      return { outcome: { ...build('awaiting-approval', null), review } };
+    } catch (reviewErr) {
+      err = reviewErr;
+    }
+  }
+
+  const status = statusOf(err);
+  let text = messageOf(err);
+  if (status === 'verification-failed') {
+    // Otherwise the cause is visible only in the state file.
+    const al = alErrorLines(
+      state.outputs.verification as VerificationOutput | undefined,
+      undefined,
+      (state.outputs.worktree as WorktreeContext | undefined)?.path,
+    );
+    if (al.length > 0) text = `${text}\n${al.join('\n')}`;
+  }
+  const message = redactPat(text, deps.prfix.app.pat);
+  const collisions = err instanceof IdCollisionError ? { collisions: err.groups } : {};
+  if (state.outputs.pushed === true) {
+    const stage = state.terminalError?.stage ?? 'fix-pr';
+    const pushed = pushedStatus(state.outputs);
+    logger.warn(`fix-pr: ${stage} failed after the rebased branch was pushed; reporting PR ${pullRequestId} as ${pushed} :: ${message}`);
+    return { outcome: build(pushed, null) };
+  }
+  if (status === 'up-to-date' || status === 'no-changes') return { outcome: build(status, null) };
+  if (err instanceof PrecheckError) {
+    logger.warn(`fix-pr: ${message}`);
+    return { outcome: build('error', message) };
+  }
+  if (status === 'error') {
+    const stage = state.terminalError?.stage ?? 'fix-pr';
+    return { outcome: build(status, `${stage}: ${message}`), ...collisions };
+  }
+  return { outcome: build(status, message), ...collisions };
+}
+
+/**
+ * How a comment job's run in hold mode ends: an outcome (held, or terminal), `'again'` after setting up an
+ * automatic round, or undefined to take `plainOutcome`'s terminal rules unchanged:
+ * - `NoChangesError` → `no-changes` (plain);
+ * - cancelled → `cancelled` in the initial run (plain); a cancelled retry stays held;
+ * - `RoundAbandonedError` → held on the previous verdict (no gate ran);
+ * - a failure that is not a gate result → terminal before any gate ran, held once one has (`inRound`);
+ * - a red gate with no fix commit (`headSha === headBeforeFix`) in the initial run → terminal (plain);
+ * - otherwise the gate's verdict is recorded on the last round, and the job runs one automatic round
+ *   (initial run, coder-fixable red, under `commentFixAttempts` and the cost cap) or holds.
+ */
+async function endCommentRun(
+  deps: FixPrDeps,
+  state: PipelineState,
+  err: unknown,
+  o: { retry: boolean; inRound: boolean },
+): Promise<PrFixOutcome | 'again' | undefined> {
+  const cf = state.outputs.commentFix as CommentFixOutput;
+  const pat = deps.prfix.app.pat;
+  if (err instanceof NoChangesError) return undefined;
+  if (state.cancelled) {
+    if (!o.retry) return undefined;
+    return holdComment(deps, state, { interrupted: true });
+  }
+  if (err instanceof RoundAbandonedError) return holdComment(deps, state);
+  const gate = gateSummary(state, err, (state.outputs.worktree as WorktreeContext | undefined)?.path);
+  if (gate === null) {
+    return o.inRound ? holdComment(deps, state, { roundFailed: redactPat(messageOf(err), pat) }) : undefined;
+  }
+  if (gate.verdict === 'red' && !o.inRound && cf.headSha === cf.headBeforeFix) return undefined;
+  recordGate(state, cf, gate, pat);
+  if (!o.retry && wantsAutoRound(deps, state, cf, gate)) {
+    cf.pending = { by: 'auto', instruction: null };
+    state.currentStage = 'fix-comments';
+    clearRunMarks(state);
+    deps.store.save(state);
+    deps.logger.info(`fix-pr: PR ${deps.pullRequestId} gate red after a fix; automatic round ${cf.rounds.length + 1}`);
+    return 'again';
+  }
+  return holdComment(deps, state);
+}
+
+/** The gate's verdict on the head the last round left; the orchestrator's terminal error is the gate's result, not the job's. */
+function recordGate(state: PipelineState, cf: CommentFixOutput, gate: GateSummary, pat: string): void {
+  const last = cf.rounds.at(-1);
+  if (last) last.gate = { ...gate, failure: gate.failure === null ? null : redactPat(gate.failure, pat) };
+  cf.verdict = gate.verdict;
+  delete state.terminalError;
+}
+
+/** Initial run only (the caller checks): a coder-fixable red, automatic rounds left, and the banked cost not over the cap. */
+function wantsAutoRound(deps: FixPrDeps, state: PipelineState, cf: CommentFixOutput, gate: GateSummary): boolean {
+  if (gate.verdict !== 'red' || !gate.coderFixable) return false;
+  if (cf.rounds.filter((r) => r.by === 'auto').length >= deps.prfix.commentFixAttempts) return false;
+  const total = (state.outputs.cost as PipelineCostInfo | undefined)?.total ?? 0;
+  return total <= deps.prfix.app.maxCostUsdPerWi;
+}
+
+/**
+ * Holds a comment job on `commentFix.verdict` (null, i.e. a head the gate
+ * has not passed, holds red). `roundFailed`: the round failed outside the gate;
+ * it is recorded (when fix-comments did not record it) and its text is the
+ * review's failure. `interrupted`: a cancelled round. Both reset the worktree
+ * to the held head, so it holds exactly what the review shows.
+ */
+async function holdComment(
+  deps: FixPrDeps,
+  state: PipelineState,
+  o: { roundFailed?: string; interrupted?: boolean } = {},
+): Promise<PrFixOutcome> {
+  const cf = state.outputs.commentFix as CommentFixOutput;
+  const now = deps.now ?? (() => new Date());
+  if (o.roundFailed !== undefined && cf.pending) {
+    const { by, instruction } = cf.pending;
+    cf.rounds.push({
+      n: cf.rounds.length + 1, at: now().toISOString(), by, instruction,
+      summary: null, commit: null, gate: null, costUsd: 0, error: o.roundFailed,
+    });
+    delete cf.pending;
+  }
+  if (o.roundFailed !== undefined || o.interrupted) await resetToHeld(deps, state, cf);
+  delete state.terminalError;
+  delete state.cancelled;
+  const failure = o.roundFailed ?? (o.interrupted && cf.verdict === null ? 'interrupted before verification' : undefined);
+  deps.logger.info(`fix-pr: PR ${deps.pullRequestId} held ${cf.verdict ?? 'red (not verified)'}`);
+  return commentHoldOutcome(deps, state, failure);
+}
+
+/** Best-effort: a failed reset only warns; the next round resets again before it starts. */
+async function resetToHeld(deps: FixPrDeps, state: PipelineState, cf: CommentFixOutput): Promise<void> {
+  const wt = state.outputs.worktree as WorktreeContext | undefined;
+  if (!wt || !cf.headSha) return;
+  try {
+    await deps.git.resetHard(wt.path, cf.headSha);
+  } catch (err) {
+    deps.logger.warn(`fix-pr: resetting ${wt.path} to the held head failed :: ${redactPat(messageOf(err), deps.prfix.app.pat)}`);
+  }
+}
+
+/** `awaiting-approval` with the review, or an error outcome when no review can be built. */
+async function commentHoldOutcome(deps: FixPrDeps, state: PipelineState, failure?: string): Promise<PrFixOutcome> {
+  try {
+    const review = await buildReview(deps.git, deps.prfix.app.pat, state.outputs, failure);
+    return { ...buildOutcome(deps.pullRequestId, state.outputs, 'awaiting-approval', null), review };
+  } catch (err) {
+    return buildOutcome(deps.pullRequestId, state.outputs, 'error', `fix-pr: ${redactPat(messageOf(err), deps.prfix.app.pat)}`);
+  }
+}
+
+/**
+ * Saves a hold. The environment goes when the held head is green (as for a
+ * rebase-only hold) and stays when it is red, so the next round skips the
+ * boot and the installs.
+ */
+async function persistHold(deps: FixPrDeps, state: PipelineState): Promise<void> {
+  const now = deps.now ?? (() => new Date());
+  const cf = state.outputs.commentFix as CommentFixOutput | undefined;
+  const green = !isCommentJob(state.outputs) || cf?.verdict === 'green';
+  if (green && (await deleteEnvironment(deps, state.outputs))) state.outputs[ENV_DELETED_KEY] = now().toISOString();
+  state.outputs[AWAITING_APPROVAL_KEY] = now().toISOString();
+  deps.store.save(state);
+  deps.logger.info(
+    `fix-pr: PR ${deps.pullRequestId} awaits approval; keeping worktree and reserved IDs${green ? '' : ' and the environment'}`,
+  );
 }
 
 async function postFailureComment(

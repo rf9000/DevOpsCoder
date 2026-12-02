@@ -167,26 +167,43 @@ export type PrFixStatus =
   | 'awaiting-approval'
   /** A held result was rejected: nothing pushed. Not `ok`. */
   | 'rejected'
-  /** A comment job's fix was committed and verified. */
+  /** A comment job's fix was pushed without a rebase. `ok`. */
   | 'comments-fixed'
-  /** A comment job that produced no change. Not `ok`. */
+  /** A comment job that produced no change: every thread dropped, or the fixer changed nothing. `ok`. */
   | 'no-changes';
 
-/** What a held (`awaiting-approval`) result shows the approver. */
+/** One chosen thread in the review; a dropped thread has no snapshot, so its location and comments are empty. */
+export type PrFixReviewThread = ThreadSnapshot & { result: ThreadAction | 'dropped' | null; text: string | null };
+
+/**
+ * What a held (`awaiting-approval`) result shows the approver. The rebase
+ * fields are absent for a comment job that did not rebase; the comment-job
+ * fields are absent for a rebase-only job.
+ */
 export interface PrFixReview {
-  preRebaseSha: string;
-  targetSha: string;
+  preRebaseSha?: string;
+  targetSha?: string;
   targetRefName: string;
   newHead: string;
-  commitsReplayed: number;
+  commitsReplayed?: number;
   /** Each conflict with every conflicted file's diff against the PR's version (`preRebaseSha`). */
-  conflicts: (ConflictResolution & { diffs: { path: string; diff: string }[] })[];
-  renumbered: RenumberedObject[];
+  conflicts?: (ConflictResolution & { diffs: { path: string; diff: string }[] })[];
+  renumbered?: RenumberedObject[];
   /** Null when the run had no verification (SKIP_BUILD_TEST). */
   tests: { passed: boolean; codeunits: number } | null;
   /** `git range-diff <target> <preRebaseSha> <newHead>`, capped. */
-  rangeDiff: string;
+  rangeDiff?: string;
   costUsd: number;
+  /** Comment job: the PR head read at intake. */
+  startHead?: string;
+  /** Comment job: the gate's verdict on `newHead`; red whenever that head has not passed the gate. */
+  verdict?: 'green' | 'red';
+  threads?: PrFixReviewThread[];
+  rounds?: FixRound[];
+  /** `git diff <head before fix-comments> <newHead>`, capped. */
+  fixDiff?: string;
+  /** Why the held head is red (or why the last round failed); null when green. */
+  failure?: string | null;
 }
 
 export interface PrFixOutcome {
@@ -202,6 +219,10 @@ export interface PrFixOutcome {
   error: string | null;
   /** Set only for `awaiting-approval`. */
   review?: PrFixReview;
+  /** Comment job: the latest result per chosen thread. */
+  threads?: ThreadResult[];
+  /** Comment job: chosen threads that were no longer open at intake. */
+  dropped?: DroppedThread[];
 }
 
 /** The PR branch already contains its target; nothing to rebase. */

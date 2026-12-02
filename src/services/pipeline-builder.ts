@@ -44,6 +44,7 @@ import {
   createSuggestionWorktreeStage,
 } from '../pipeline/stages/suggestions.ts';
 import type { PrFixConfig } from '../prfix/config.ts';
+import { createFixCommentsStage } from '../prfix/fix-comments.ts';
 import { ninjaFactoryFor } from '../prfix/fix-pr.ts';
 import type { NinjaClient } from '../prfix/ninja.ts';
 import type { PrFixGit } from '../prfix/prfix-git.ts';
@@ -54,6 +55,7 @@ import {
   createPushRebasedStage,
   createRebaseStage,
   createRenumberStage,
+  createReplyThreadsStage,
 } from '../prfix/stages.ts';
 
 const ANALYZER_PROMPT_PATH = `${import.meta.dir}/../prompts/analyzer.md`;
@@ -68,6 +70,7 @@ const DRAFT_PR_DESCRIPTION_PROMPT_PATH = `${import.meta.dir}/../prompts/draft-pr
 const PR_MESSAGE_PROMPT_PATH = `${import.meta.dir}/../prompts/pr-message.md`;
 const APPLY_SUGGESTIONS_PROMPT_PATH = `${import.meta.dir}/../prompts/apply-suggestions.md`;
 const REBASE_RESOLVER_PROMPT_PATH = `${import.meta.dir}/../prompts/rebase-resolver.md`;
+const FIX_COMMENTS_PROMPT_PATH = `${import.meta.dir}/../prompts/fix-comments.md`;
 const REVIEWER_AXIS_PROMPT_PATHS: Record<typeof REVIEW_AXES[number], string> = {
   'safety-correctness': `${import.meta.dir}/../prompts/reviewers/safety-correctness.md`,
   'performance': `${import.meta.dir}/../prompts/reviewers/performance.md`,
@@ -442,46 +445,89 @@ export interface PrFixPipelineDeps {
   ninja?: () => NinjaClient;
   /** Dashboard mode: omit `push-rebased` and `pr-comment`; `approvePrFix` runs them later. */
   holdBeforePush?: boolean;
+  /**
+   * A job with chosen comment threads: `fix-comments` runs after
+   * `renumber-collisions`, and the gate stages are `costFree` so a fixer call
+   * that crossed the cap is still verified (they make no LLM call at
+   * `maxTestFixAttempts: 0`).
+   */
+  commentJob?: boolean;
+  /** fix-comments prompt override. Default reads src/prompts/fix-comments.md. */
+  fixCommentsPromptTemplate?: string;
 }
 
-/** fix-pr's last two stages, `[push-rebased, pr-comment]`: the tail of the pipeline, and what `approvePrFix` runs. */
-export function buildPrFixFinishStages(deps: Pick<PrFixPipelineDeps, 'ado' | 'git' | 'keepEnv'>): Stage[] {
+/** The push and the success comment: the CLI pipeline's tail. */
+function buildPrFixPushStages(deps: Pick<PrFixPipelineDeps, 'ado' | 'git' | 'keepEnv'>): Stage[] {
   return [createPushRebasedStage({ git: deps.git }), createPrCommentStage({ ado: deps.ado, keepEnv: deps.keepEnv ?? false })];
 }
 
 /**
+ * What `approvePrFix` runs: `[push-rebased, pr-comment, reply-threads]`.
+ * `reply-threads` runs only for a pushed comment job (its `canRun`).
+ */
+export function buildPrFixFinishStages(deps: Pick<PrFixPipelineDeps, 'ado' | 'git' | 'keepEnv'>): Stage[] {
+  return [...buildPrFixPushStages(deps), createReplyThreadsStage({ ado: deps.ado })];
+}
+
+function prFixSkills(deps: PrFixPipelineDeps): DiscoveredSkill[] {
+  const config = deps.prfix.app;
+  return (
+    deps.discoveredSkills ??
+    mergeSkills(
+      discoverTargetRepoSkills(config.targetRepoPath),
+      config.skillsSourceDir ? discoverSkillsIn(join(config.skillsSourceDir, 'skills')) : [],
+    )
+  );
+}
+
+/**
+ * `[env-provision, build-and-test]`, or nothing under SKIP_BUILD_TEST.
+ * build-and-test runs with no fix budget whatever the config says. With
+ * `costFree` both may run past the cost cap.
+ */
+function buildPrFixGateStages(deps: PrFixPipelineDeps, runner: AgentRunner, costFree: boolean): Stage[] {
+  const config = deps.prfix.app;
+  if (config.skipBuildTest) return [];
+  const continiaCli = deps.continiaCli ?? createContiniaCli({ config, onRetry: (message) => deps.logger.warn(message) });
+  const stages = [
+    createEnvProvisionStage({ config, continiaCli, logger: deps.logger }),
+    createBuildAndTestStage({
+      config: { ...config, maxTestFixAttempts: 0 },
+      continiaCli,
+      runner,
+      logger: deps.logger,
+      fixerPromptTemplate: deps.testFixerPromptTemplate ?? readFileSync(TEST_FIXER_PROMPT_PATH, 'utf-8'),
+      discoveredSkills: prFixSkills(deps),
+      ...(deps.discoverTestCodeunits ? { discoverTestCodeunits: deps.discoverTestCodeunits } : {}),
+    }),
+  ];
+  return costFree ? stages.map((s) => ({ ...s, costFree: true })) : stages;
+}
+
+function buildFixCommentsStageFor(deps: PrFixPipelineDeps, runner: AgentRunner): Stage {
+  return createFixCommentsStage({
+    prfix: deps.prfix,
+    git: deps.git,
+    runner,
+    promptTemplate: deps.fixCommentsPromptTemplate ?? readFileSync(FIX_COMMENTS_PROMPT_PATH, 'utf-8'),
+    discoveredSkills: prFixSkills(deps),
+  });
+}
+
+/**
  * fix-pr: [pr-intake, pr-worktree, rebase-onto-target, renumber-collisions,
- * (env-provision, build-and-test), push-rebased, pr-comment]. Renumbering runs
- * before the gate, so it compiles the renumbered tree. build-and-test runs with no fix
- * budget whatever the config says: the PR is rebased, not rewritten, so a red
- * gate means no push. Worktree and environment cleanup run in `fixPr`'s
+ * (fix-comments), (env-provision, build-and-test), push-rebased, pr-comment].
+ * Renumbering runs before the gate, so it compiles the renumbered tree.
+ * build-and-test runs with no fix budget whatever the config says: the PR is
+ * rebased, not rewritten, so a red gate means no push. `fix-comments` and the
+ * `costFree` gate exist only with `commentJob`; without it the list is the
+ * rebase-only pipeline. Worktree and environment cleanup run in `fixPr`'s
  * finally, because the orchestrator stops at the first failing stage.
  */
 export function buildPrFixPipeline(deps: PrFixPipelineDeps): Stage[] {
   const config = deps.prfix.app;
   const runner = deps.runner ?? createClaudeAgentRunner({ config, logger: deps.logger });
-  const verifyStages: Stage[] = [];
-  if (!config.skipBuildTest) {
-    const continiaCli =
-      deps.continiaCli ?? createContiniaCli({ config, onRetry: (message) => deps.logger.warn(message) });
-    verifyStages.push(
-      createEnvProvisionStage({ config, continiaCli, logger: deps.logger }),
-      createBuildAndTestStage({
-        config: { ...config, maxTestFixAttempts: 0 },
-        continiaCli,
-        runner,
-        logger: deps.logger,
-        fixerPromptTemplate: deps.testFixerPromptTemplate ?? readFileSync(TEST_FIXER_PROMPT_PATH, 'utf-8'),
-        discoveredSkills:
-          deps.discoveredSkills ??
-          mergeSkills(
-            discoverTargetRepoSkills(config.targetRepoPath),
-            config.skillsSourceDir ? discoverSkillsIn(join(config.skillsSourceDir, 'skills')) : [],
-          ),
-        ...(deps.discoverTestCodeunits ? { discoverTestCodeunits: deps.discoverTestCodeunits } : {}),
-      }),
-    );
-  }
+  const commentJob = deps.commentJob === true;
   return [
     createPrIntakeStage({ ado: deps.ado }),
     createPrWorktreeStage({ git: deps.git }),
@@ -492,7 +538,14 @@ export function buildPrFixPipeline(deps: PrFixPipelineDeps): Stage[] {
       promptTemplate: deps.resolverPromptTemplate ?? readFileSync(REBASE_RESOLVER_PROMPT_PATH, 'utf-8'),
     }),
     createRenumberStage({ git: deps.git, prfix: deps.prfix, ninja: deps.ninja ?? ninjaFactoryFor(deps.prfix) }),
-    ...verifyStages,
-    ...(deps.holdBeforePush ? [] : buildPrFixFinishStages(deps)),
+    ...(commentJob ? [buildFixCommentsStageFor(deps, runner)] : []),
+    ...buildPrFixGateStages(deps, runner, commentJob),
+    ...(deps.holdBeforePush ? [] : commentJob ? buildPrFixFinishStages(deps) : buildPrFixPushStages(deps)),
   ];
+}
+
+/** One "Fix and run again" round for `retryPrFix`: `[fix-comments, env-provision, build-and-test]`, the gate `costFree`. */
+export function buildPrFixRoundStages(deps: PrFixPipelineDeps): Stage[] {
+  const runner = deps.runner ?? createClaudeAgentRunner({ config: deps.prfix.app, logger: deps.logger });
+  return [buildFixCommentsStageFor(deps, runner), ...buildPrFixGateStages(deps, runner, true)];
 }

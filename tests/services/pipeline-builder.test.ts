@@ -1,7 +1,12 @@
 import { describe, it, expect, mock } from 'bun:test';
 import { buildPipeline, type PipelineBuilderDeps } from '../../src/services/pipeline-builder.ts';
 import { buildSuggestionPipeline } from '../../src/services/pipeline-builder.ts';
-import { buildPrFixFinishStages, buildPrFixPipeline, type PrFixPipelineDeps } from '../../src/services/pipeline-builder.ts';
+import {
+  buildPrFixFinishStages,
+  buildPrFixPipeline,
+  buildPrFixRoundStages,
+  type PrFixPipelineDeps,
+} from '../../src/services/pipeline-builder.ts';
 import { loadPrFixConfig, type PrFixConfig } from '../../src/prfix/config.ts';
 import { VerificationFailedError } from '../../src/types/index.ts';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'fs';
@@ -631,7 +636,41 @@ describe('buildPrFixPipeline', () => {
     expect(buildPrFixPipeline(d).map((s) => s.name)).toEqual([
       'pr-intake', 'pr-worktree', 'rebase-onto-target', 'renumber-collisions', 'env-provision', 'build-and-test',
     ]);
-    expect(buildPrFixFinishStages(d).map((s) => s.name)).toEqual(['push-rebased', 'pr-comment']);
+    expect(buildPrFixFinishStages(d).map((s) => s.name)).toEqual(['push-rebased', 'pr-comment', 'reply-threads']);
+  });
+
+  it('buildPrFixPipeline without commentJob is unchanged', () => {
+    const verified = prfixFor({ SKIP_BUILD_TEST: 'false', CONTINIA_API_TOKEN: 'tok' });
+    const stages = buildPrFixPipeline(deps(verified, { fixCommentsPromptTemplate: 'P' }));
+    expect(stages.map((s) => s.name)).toEqual([
+      'pr-intake', 'pr-worktree', 'rebase-onto-target', 'renumber-collisions', 'env-provision', 'build-and-test',
+      'push-rebased', 'pr-comment',
+    ]);
+    expect(stages.find((s) => s.name === 'build-and-test')?.costFree).toBeFalsy();
+    expect(stages.find((s) => s.name === 'env-provision')?.costFree).toBeFalsy();
+  });
+
+  it('with commentJob it inserts fix-comments before env-provision and marks the gate stages costFree', () => {
+    const verified = prfixFor({ SKIP_BUILD_TEST: 'false', CONTINIA_API_TOKEN: 'tok' });
+    const stages = buildPrFixPipeline(deps(verified, { commentJob: true, holdBeforePush: true, fixCommentsPromptTemplate: 'P' }));
+    expect(stages.map((s) => s.name)).toEqual([
+      'pr-intake', 'pr-worktree', 'rebase-onto-target', 'renumber-collisions', 'fix-comments', 'env-provision', 'build-and-test',
+    ]);
+    expect(stages.find((s) => s.name === 'env-provision')?.costFree).toBe(true);
+    expect(stages.find((s) => s.name === 'build-and-test')?.costFree).toBe(true);
+    expect(stages.find((s) => s.name === 'fix-comments')?.costFree).toBeFalsy();
+  });
+
+  it('buildPrFixRoundStages is [fix-comments, env-provision, build-and-test]', () => {
+    const verified = prfixFor({ SKIP_BUILD_TEST: 'false', CONTINIA_API_TOKEN: 'tok' });
+    const stages = buildPrFixRoundStages(deps(verified, { fixCommentsPromptTemplate: 'P' }));
+    expect(stages.map((s) => s.name)).toEqual(['fix-comments', 'env-provision', 'build-and-test']);
+    expect(stages.slice(1).every((s) => s.costFree === true)).toBe(true);
+  });
+
+  it('buildPrFixFinishStages ends with reply-threads', () => {
+    const d = deps(prfixFor());
+    expect(buildPrFixFinishStages(d).map((s) => s.name).at(-1)).toBe('reply-threads');
   });
 
   it('build-and-test gets maxTestFixAttempts 0', async () => {

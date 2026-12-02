@@ -2,7 +2,7 @@ import { join } from 'path';
 import type { Stage } from '../pipeline/stage.ts';
 import { createAdoClient } from '../sdk/azure-devops-client.ts';
 import { createContiniaCli } from '../services/continia-cli.ts';
-import { buildPrFixFinishStages, buildPrFixPipeline } from '../services/pipeline-builder.ts';
+import { buildPrFixFinishStages, buildPrFixPipeline, buildPrFixRoundStages } from '../services/pipeline-builder.ts';
 import { PipelineStateStore } from '../state/state-store.ts';
 import type { GitLock } from '../utils/git-lock.ts';
 import type { Logger } from '../utils/logger.ts';
@@ -15,9 +15,14 @@ export type PrFixSharedDeps = Pick<FixPrDeps, 'prfix' | 'logger' | 'ado' | 'git'
 
 export interface PrFixRuntime {
   deps: PrFixSharedDeps;
-  /** The fix-pr pipeline; with `holdBeforePush` it stops before `push-rebased`. */
-  pipeline(opts: { keepEnv: boolean; holdBeforePush?: boolean }): Stage[];
-  /** `[push-rebased, pr-comment]`, for `approvePrFix`. */
+  /**
+   * The fix-pr pipeline; with `holdBeforePush` it stops before `push-rebased`,
+   * with `commentJob` it runs `fix-comments` before a `costFree` gate.
+   */
+  pipeline(opts: { keepEnv: boolean; holdBeforePush?: boolean; commentJob?: boolean }): Stage[];
+  /** `[fix-comments, env-provision, build-and-test]`, for `retryPrFix`. */
+  roundStages(): Stage[];
+  /** `[push-rebased, pr-comment, reply-threads]`, for `approvePrFix`. */
   finishStages(opts: { keepEnv: boolean }): Stage[];
 }
 
@@ -37,8 +42,20 @@ export function createPrFixRuntime(args: { prfix: PrFixConfig; logger: Logger; g
   const store = new PipelineStateStore(join(config.stateDir, 'prfix'));
   return {
     deps: { prfix, logger, ado, git, continiaCli, store, ninja },
-    pipeline: ({ keepEnv, holdBeforePush }) =>
-      buildPrFixPipeline({ prfix, logger, ado, git, continiaCli, keepEnv, ninja, ...(holdBeforePush ? { holdBeforePush } : {}) }),
+    pipeline: ({ keepEnv, holdBeforePush, commentJob }) =>
+      buildPrFixPipeline({
+        prfix,
+        logger,
+        ado,
+        git,
+        continiaCli,
+        keepEnv,
+        ninja,
+        ...(holdBeforePush ? { holdBeforePush } : {}),
+        ...(commentJob ? { commentJob } : {}),
+      }),
+    // keepEnv only matters to pr-comment, which a round does not run.
+    roundStages: () => buildPrFixRoundStages({ prfix, logger, ado, git, continiaCli, keepEnv: false, ninja }),
     finishStages: ({ keepEnv }) => buildPrFixFinishStages({ ado, git, keepEnv }),
   };
 }
