@@ -4,6 +4,7 @@ import type { PrFixGit } from './prfix-git.ts';
 import {
   finalHeadSha,
   isCommentJob,
+  lastGate,
   type CommentFixOutput,
   type PrFixInput,
   type PrFixReview,
@@ -118,5 +119,5 @@ function reviewThreads(input: Partial<PrFixInput>, cf: CommentFixOutput): PrFixR
 function reviewFailure(cf: CommentFixOutput, unverified: string | undefined): string | null {
   if (cf.verdict === 'green') return null;
   if (cf.verdict === null) return unverified ?? 'not verified';
-  return [...cf.rounds].reverse().find((r) => r.gate !== null)?.gate?.failure ?? null;
+  return lastGate(cf)?.failure ?? null;
 }

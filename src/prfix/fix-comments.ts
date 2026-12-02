@@ -28,6 +28,7 @@ import {
   NoChangesError,
   RoundAbandonedError,
   isCommentJob,
+  lastGate,
   type CommentFixOutput,
   type FixRound,
   type PrFixInput,
@@ -378,8 +379,16 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
       const baseline = await git.headSha(path);
       if (n === 1) cf.headBeforeFix = baseline;
 
-      const previous = cf.rounds[n - 2];
-      if (n > 1 && previous?.gate?.verdict === 'red' && !previous.gate.coderFixable && instruction === null) {
+      // "The previous gate" is the last round a gate judged: a refused or
+      // abandoned round in between records none and must not hide it.
+      const previousGate = n > 1 ? lastGate(cf) : null;
+      // Gate-only (no fixer call) when nothing new was asked for and either the
+      // last gate failed on something no edit fixes (an environment fault), or
+      // the head carries a fix commit the gate has not judged yet (a round cut
+      // off mid-gate): running the fixer again would only change nothing.
+      const envFault = previousGate?.verdict === 'red' && !previousGate.coderFixable;
+      const unverifiedFix = cf.verdict === null && cf.headSha !== '' && cf.headSha !== cf.headBeforeFix;
+      if (n > 1 && instruction === null && (envFault || unverifiedFix)) {
         pushRound({ n, at, by, instruction, summary: null, commit: null, gate: null, costUsd: 0, error: null });
         return state;
       }
@@ -400,7 +409,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         diff: await git.diff(path, worktree.baseSha, 'HEAD'),
         round: n,
         instruction,
-        failure: n > 1 ? (cf.rounds[n - 2]?.gate?.failure ?? null) : null,
+        failure: previousGate?.failure ?? null,
         skills: deps.discoveredSkills,
       });
       const canUseTool = composeCanUseTool([

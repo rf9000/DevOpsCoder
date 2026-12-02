@@ -12,6 +12,9 @@ import {
   type FixPrDeps,
 } from '../../src/prfix/fix-pr.ts';
 import { buildPrFixFinishStages } from '../../src/services/pipeline-builder.ts';
+import { createFixCommentsStage } from '../../src/prfix/fix-comments.ts';
+import type { AgentRunner } from '../../src/pipeline/agent-stage.ts';
+import { TEST_USAGE } from '../helpers/agent-usage.ts';
 import type { PrFixConfig } from '../../src/prfix/config.ts';
 import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
 import type { NinjaClient } from '../../src/prfix/ninja.ts';
@@ -1468,6 +1471,73 @@ describe('fix-pr comment jobs', () => {
     expect(typeof heldSince(store)).toBe('string');
     expect(store.load(PR_ID)?.cancelled).toBeUndefined();
     expect(r.deleteEnvironment).not.toHaveBeenCalled();
+  });
+
+  /** The real fix-comments stage on the harness's git, with a counting fake runner. */
+  function realFixComments(r: ReturnType<typeof makeCommentDeps>) {
+    const runs: unknown[] = [];
+    const runner = {
+      run: mock(async (args: unknown) => {
+        runs.push(args);
+        return { value: { summary: 's', threads: [] }, costUsd: 0.1, toolUsage: {}, usage: TEST_USAGE };
+      }),
+    } as unknown as AgentRunner;
+    const git = {
+      ...(r.deps.git as unknown as Record<string, unknown>),
+      commitAll: mock(async () => null),
+      dirtyPaths: mock(async () => []),
+    } as unknown as PrFixGit;
+    const s = createFixCommentsStage({ prfix: r.deps.prfix, git, runner, promptTemplate: 'SYSTEM', discoveredSkills: [] });
+    return { stage: s, runs };
+  }
+
+  it('a retry after a round cancelled mid-gate re-runs the gate without a fixer call and can go green', async () => {
+    const store = newStore();
+    await heldJob(store, [vfe()]);
+    // Round 2 commits, then the run is cut off before its gate: verdict null on fix0002.
+    const abortFlag = { aborted: false };
+    const cutCalls: string[] = [];
+    const cut = makeCommentDeps(store, { calls: cutCalls, abortFlag });
+    await retryPrFix({
+      ...cut.deps,
+      roundStages: [fixComments([() => { abortFlag.aborted = true; }], cutCalls), env, gate(['green'], cutCalls)],
+      by: 'rf',
+      instruction: 'x',
+    });
+    expect(cfOf(store)).toMatchObject({ verdict: null, headSha: 'fix0002' });
+
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls, worktreeHead: 'fix0002' });
+    const real = realFixComments(r);
+    const o = await retryPrFix({ ...r.deps, roundStages: [real.stage, env, gate(['green'], calls)], by: 'rf', instruction: null });
+    expect(real.runs).toHaveLength(0);
+    expect(calls).toContain('build-and-test');
+    expect(o).toMatchObject({ ok: true, status: 'awaiting-approval', newHead: 'fix0002' });
+    expect(o.review?.verdict).toBe('green');
+    expect(o.review?.rounds?.[2]).toMatchObject({ n: 3, by: 'rf', summary: null, commit: null, error: null });
+    expect(o.review?.rounds?.[2]?.gate?.verdict).toBe('green');
+  });
+
+  it('a gate-only retry after an environment fault holds with the gate\'s verdict', async () => {
+    const store = newStore();
+    const envFault = () => new Error('could not deploy App: symbol-fetch-failed');
+    await heldJob(store, [envFault()]);
+    // A refused round in between records no gate; it must not hide the fault.
+    const refused = makeCommentDeps(store, { prReadFails: true });
+    await retryPrFix({ ...refused.deps, roundStages: [], by: 'rf', instruction: null });
+    expect(cfOf(store).rounds).toHaveLength(2);
+
+    const calls: string[] = [];
+    const r = makeCommentDeps(store, { calls });
+    const real = realFixComments(r);
+    const o = await retryPrFix({ ...r.deps, roundStages: [real.stage, env, gate([envFault()], calls)], by: 'rf', instruction: null });
+    expect(real.runs).toHaveLength(0);
+    expect(calls.filter((c) => c === 'build-and-test')).toHaveLength(1);
+    expect(o.status).toBe('awaiting-approval');
+    expect(o.review?.verdict).toBe('red');
+    expect(o.review?.failure).toBe('could not deploy App: symbol-fetch-failed');
+    expect(o.review?.rounds?.[2]).toMatchObject({ n: 3, summary: null, commit: null });
+    expect(o.review?.rounds?.[2]?.gate).toMatchObject({ verdict: 'red', coderFixable: false });
   });
 
   it('approvePrFix refuses a red hold and leaves it held', async () => {

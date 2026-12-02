@@ -65,6 +65,19 @@ function commentFixOf(outputs: Record<string, unknown>): CommentFixOutput | unde
   return outputs.commentFix as CommentFixOutput | undefined;
 }
 
+/**
+ * The gate of the last round a gate judged, or null when none has. A refused,
+ * abandoned or failed round records no gate, so it never hides the failure
+ * the head is actually held on.
+ */
+export function lastGate(cf: Pick<CommentFixOutput, 'rounds'>): GateSummary | null {
+  for (let i = cf.rounds.length - 1; i >= 0; i--) {
+    const gate = cf.rounds[i]?.gate;
+    if (gate) return gate;
+  }
+  return null;
+}
+
 /** The job fixes comment threads: `commentFix` holds at least one. */
 export function isCommentJob(outputs: Record<string, unknown>): boolean {
   return (commentFixOf(outputs)?.threads?.length ?? 0) > 0;

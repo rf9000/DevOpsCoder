@@ -11,6 +11,7 @@ import type { PrFixConfig } from '../../src/prfix/config.ts';
 import {
   NoChangesError,
   RoundAbandonedError,
+  lastGate,
   type CommentFixOutput,
   type FixRound,
   type ThreadSnapshot,
@@ -551,6 +552,102 @@ describe('fix-comments pending, protected paths and honest results', () => {
     );
     expect(cfOf(state).rounds[1]?.error).toContain('bin/x.app');
     expect(calls.resetHard.mock.calls.at(-1)).toEqual(['/w/prfix-42', BASELINE]);
+  });
+});
+
+describe('fix-comments previous gate', () => {
+  const redEnv = { verdict: 'red' as const, coderFixable: false, failure: 'env fault' };
+  const redCode = { verdict: 'red' as const, coderFixable: true, failure: 'BOOM' };
+  const refused = (n: number) => round(n, { summary: null, commit: null, error: 'cost cap reached' });
+
+  it('an unverified fix commit with no instruction is a gate-only round', async () => {
+    const state = makeState(
+      commentFix({
+        headBeforeFix: 'h0',
+        headSha: 'c2',
+        rounds: [round(1, { gate: redCode }), round(2, { commit: 'c2' })],
+        verdict: null,
+        pending: { by: 'rf', instruction: null },
+      }),
+    );
+    const r = fakeRunner();
+    const { git, calls } = fakeGit();
+    await stage(git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(0);
+    expect(calls.commitAll).not.toHaveBeenCalled();
+    expect(cfOf(state).rounds[2]).toMatchObject({ n: 3, by: 'rf', summary: null, commit: null, gate: null, error: null });
+    expect(cfOf(state).headSha).toBe('c2');
+    expect(cfOf(state).pending).toBeUndefined();
+  });
+
+  it('an unverified fix commit with an instruction still calls the fixer', async () => {
+    const state = makeState(
+      commentFix({
+        headBeforeFix: 'h0',
+        headSha: 'c2',
+        rounds: [round(1, { gate: redCode }), round(2, { commit: 'c2' })],
+        verdict: null,
+        pending: { by: 'rf', instruction: 'and rename y' },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(fakeGit({ commit: 'c3' }).git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(1);
+  });
+
+  it('a head with no fix commit (rebase, fixer changed nothing) is not gate-only', async () => {
+    const state = makeState(
+      commentFix({
+        rebase: true,
+        headBeforeFix: 'h0',
+        headSha: 'h0',
+        rounds: [round(1, { commit: null })],
+        verdict: null,
+        pending: { by: 'rf', instruction: null },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(fakeGit({ commit: 'c2' }).git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(1);
+  });
+
+  it('an environment fault before a refused round still makes the next round gate-only', async () => {
+    const state = makeState(
+      commentFix({
+        headBeforeFix: 'h0',
+        headSha: 'c1',
+        rounds: [round(1, { gate: redEnv }), refused(2)],
+        verdict: 'red',
+        pending: { by: 'rf', instruction: null },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(fakeGit().git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(0);
+    expect(cfOf(state).rounds[2]).toMatchObject({ n: 3, summary: null, commit: null, error: null });
+  });
+
+  it('the gate failure reaches the fixer past a refused or abandoned round', async () => {
+    const state = makeState(
+      commentFix({
+        headBeforeFix: 'h0',
+        headSha: 'c1',
+        rounds: [round(1, { gate: redCode }), refused(2), round(3, { commit: null, error: 'round 3 changed nothing' })],
+        verdict: 'red',
+        pending: { by: 'rf', instruction: null },
+      }),
+    );
+    const r = fakeRunner();
+    await stage(fakeGit({ commit: 'c4' }).git, r.runner).execute(state, makeCtx());
+    expect(r.calls.length).toBe(1);
+    expect(r.calls[0]!.prompt).toContain('Previous verification failure');
+    expect(r.calls[0]!.prompt).toContain('BOOM');
+    expect(r.calls[0]!.prompt).not.toContain('cost cap reached');
+  });
+
+  it('lastGate is the gate of the last judged round', () => {
+    expect(lastGate(commentFix())).toBeNull();
+    expect(lastGate(commentFix({ rounds: [round(1, { gate: redCode }), refused(2)] }))).toEqual(redCode);
   });
 });
 
