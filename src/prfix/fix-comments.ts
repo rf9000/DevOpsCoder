@@ -31,6 +31,7 @@ import {
   type CommentFixOutput,
   type FixRound,
   type PrFixInput,
+  type ThreadOption,
   type ThreadResult,
   type ThreadSnapshot,
 } from './types.ts';
@@ -47,13 +48,45 @@ export const fixCommentsOutputSchema = z.object({
   threads: z.array(
     z.object({
       threadId: z.number().int(),
-      action: z.enum(['fixed', 'declined']),
+      action: z.enum(['fixed', 'declined', 'needs-decision']),
       text: z.string(),
+      // Lenient on purpose: a reply that fails to parse costs a whole retry.
+      // `normalizeThreadResult` enforces the real shape.
+      options: z
+        .array(z.object({ label: z.string().nullish(), detail: z.string().nullish() }))
+        .nullish(),
     }),
   ),
 });
 
 export type FixCommentsOutput = z.infer<typeof fixCommentsOutputSchema>;
+
+export const MAX_OPTION_LABEL_CHARS = 80;
+export const MAX_OPTION_DETAIL_CHARS = 600;
+export const MAX_THREAD_OPTIONS = 4;
+
+/**
+ * One thread of the fixer's reply as the pipeline stores it. Options survive
+ * only on `needs-decision`: labels and details are cut to their caps, an
+ * option without a label is dropped and at most `MAX_THREAD_OPTIONS` are
+ * kept. A `needs-decision` left with fewer than two options is a `declined`,
+ * because one option is not a choice. `redact` is applied to every string.
+ */
+export function normalizeThreadResult(
+  t: FixCommentsOutput['threads'][number],
+  redact: (s: string) => string,
+): ThreadResult {
+  const base = { threadId: t.threadId, text: redact(t.text) };
+  if (t.action !== 'needs-decision') return { ...base, action: t.action };
+  const options: ThreadOption[] = [];
+  for (const o of t.options ?? []) {
+    const label = redact((o.label ?? '').trim()).slice(0, MAX_OPTION_LABEL_CHARS);
+    if (label === '') continue;
+    options.push({ label, detail: redact((o.detail ?? '').trim()).slice(0, MAX_OPTION_DETAIL_CHARS) });
+    if (options.length === MAX_THREAD_OPTIONS) break;
+  }
+  return options.length >= 2 ? { ...base, action: 'needs-decision', options } : { ...base, action: 'declined' };
+}
 
 /**
  * The fixer's whole tool set, passed as the SDK's `tools`: the base set of
@@ -409,6 +442,8 @@ export function buildFixCommentsPrompt(a: BuildFixCommentsPromptArgs): string {
     const earlier = a.results.find((r) => r.threadId === t.threadId);
     if (earlier) {
       s.push(`\nEarlier result for this thread: ${earlier.action} — ${earlier.text}`);
+      // The admin's instruction may name one of these by its label alone.
+      for (const o of earlier.options ?? []) s.push(`- Option offered: ${o.label} — ${o.detail}`);
     }
   }
 
@@ -647,9 +682,9 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         await failRound(GIT_ENTRY_CHANGED, restored);
       };
 
-      let value: FixCommentsOutput;
+      let value: { summary: string; threads: ThreadResult[] };
       try {
-        let result: FixCommentsOutput | undefined;
+        let result: { summary: string; threads: ThreadResult[] } | undefined;
         for (let attempt = 0; ; attempt++) {
           try {
             const r = await deps.runner.run<FixCommentsOutput>({
@@ -677,7 +712,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
             const pat = prfix.app.pat;
             result = {
               summary: redactPat(r.value.summary, pat),
-              threads: r.value.threads.map((t) => ({ ...t, text: redactPat(t.text, pat) })),
+              threads: r.value.threads.map((t) => normalizeThreadResult(t, (s) => redactPat(s, pat))),
             };
             break;
           } catch (err) {
@@ -735,7 +770,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
           t.threadId,
           commit === null && t.action === 'fixed'
             ? { threadId: t.threadId, action: 'declined', text: `reported fixed, but nothing was changed: ${t.text}` }
-            : { threadId: t.threadId, action: t.action, text: t.text },
+            : t,
         );
       }
       if (n === 1) {

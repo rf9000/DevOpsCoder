@@ -9,6 +9,8 @@ import {
   fixCommentsToolDecision,
   hasAliasSegment,
   isProtectedPath,
+  fixCommentsOutputSchema,
+  normalizeThreadResult,
   type BuildFixCommentsPromptArgs,
 } from '../../src/prfix/fix-comments.ts';
 import type { PrFixGit } from '../../src/prfix/prfix-git.ts';
@@ -190,7 +192,91 @@ function round(n: number, over: Partial<FixRound> = {}): FixRound {
   };
 }
 
+describe('normalizeThreadResult', () => {
+  const id = (s: string) => s;
+  const two = [
+    { label: 'Log directly', detail: 'Call Session.LogMessage.' },
+    { label: 'Keep all', detail: 'Drop the trim.' },
+  ];
+
+  it('keeps a needs-decision with its options', () => {
+    expect(normalizeThreadResult({ threadId: 7, action: 'needs-decision', text: 'two ways', options: two }, id)).toEqual({
+      threadId: 7,
+      action: 'needs-decision',
+      text: 'two ways',
+      options: two,
+    });
+  });
+
+  it('turns a needs-decision with fewer than two usable options into a declined', () => {
+    for (const options of [undefined, null, [], [two[0]!], [two[0]!, { label: '  ', detail: 'no label' }]]) {
+      expect(normalizeThreadResult({ threadId: 7, action: 'needs-decision', text: 't', options }, id)).toEqual({
+        threadId: 7,
+        action: 'declined',
+        text: 't',
+      });
+    }
+  });
+
+  it('drops options from fixed and declined results', () => {
+    expect(normalizeThreadResult({ threadId: 7, action: 'fixed', text: 't', options: two }, id)).toEqual({
+      threadId: 7,
+      action: 'fixed',
+      text: 't',
+    });
+    expect(normalizeThreadResult({ threadId: 7, action: 'declined', text: 't', options: two }, id).options).toBeUndefined();
+  });
+
+  it('caps the label, the detail and the number of options, and redacts every string', () => {
+    const many = Array.from({ length: 6 }, (_, i) => ({ label: `L${i} SECRET ${'x'.repeat(200)}`, detail: `SECRET ${'y'.repeat(900)}` }));
+    const r = normalizeThreadResult({ threadId: 7, action: 'needs-decision', text: 'has SECRET', options: many }, (s) =>
+      s.replaceAll('SECRET', '***'),
+    );
+    expect(r.text).toBe('has ***');
+    expect(r.options).toHaveLength(4);
+    expect(r.options![0]!.label).toHaveLength(80);
+    expect(r.options![0]!.detail).toHaveLength(600);
+    expect(JSON.stringify(r)).not.toContain('SECRET');
+  });
+
+  it('the schema accepts a reply with and without options, and a null detail', () => {
+    const parsed = fixCommentsOutputSchema.parse({
+      summary: 's',
+      threads: [
+        { threadId: 1, action: 'fixed', text: 'a' },
+        { threadId: 2, action: 'needs-decision', text: 'b', options: [{ label: 'A', detail: null }, { label: 'B' }] },
+      ],
+    });
+    expect(normalizeThreadResult(parsed.threads[1]!, id).options).toEqual([
+      { label: 'A', detail: '' },
+      { label: 'B', detail: '' },
+    ]);
+  });
+});
+
 describe('buildFixCommentsPrompt', () => {
+  it('repeats the options an earlier needs-decision offered', () => {
+    const p = buildFixCommentsPrompt(
+      promptArgs({
+        threads: [thread(7, { instruction: 'Log directly' })],
+        results: [
+          {
+            threadId: 7,
+            action: 'needs-decision',
+            text: 'two ways',
+            options: [
+              { label: 'Log directly', detail: 'Call Session.LogMessage.' },
+              { label: 'Keep all', detail: 'Drop the trim.' },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(p).toContain('Earlier result for this thread: needs-decision — two ways');
+    expect(p).toContain('- Option offered: Log directly — Call Session.LogMessage.');
+    expect(p).toContain('- Option offered: Keep all — Drop the trim.');
+  });
+
   it('lists each thread with location, instruction and chain', () => {
     const p = buildFixCommentsPrompt(
       promptArgs({

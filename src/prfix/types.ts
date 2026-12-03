@@ -11,12 +11,25 @@ export interface PrFixInput {
   rebase?: boolean;
 }
 
-export type ThreadAction = 'fixed' | 'declined';
+/**
+ * `needs-decision`: the fixer found several workable ways to resolve the
+ * thread and the choice is not its to make. Nothing was changed for it, so it
+ * counts as not fixed wherever `declined` does.
+ */
+export type ThreadAction = 'fixed' | 'declined' | 'needs-decision';
+
+/** One way to resolve a `needs-decision` thread, offered to the admin. */
+export interface ThreadOption {
+  label: string;
+  detail: string;
+}
 
 export interface ThreadResult {
   threadId: number;
   action: ThreadAction;
   text: string;
+  /** Present only on `needs-decision`: two to four options. */
+  options?: ThreadOption[];
 }
 
 export interface GateSummary {
@@ -188,7 +201,12 @@ export type PrFixStatus =
   | 'no-changes';
 
 /** One chosen thread in the review; a dropped thread has no snapshot, so its location and comments are empty. */
-export type PrFixReviewThread = ThreadSnapshot & { result: ThreadAction | 'dropped' | null; text: string | null };
+export type PrFixReviewThread = ThreadSnapshot & {
+  result: ThreadAction | 'dropped' | null;
+  text: string | null;
+  /** The options of a `needs-decision` result. */
+  options?: ThreadOption[];
+};
 
 /**
  * What a held (`awaiting-approval`) result shows the approver. The rebase

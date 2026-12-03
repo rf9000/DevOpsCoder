@@ -330,6 +330,11 @@ describe('comment-job rendering', () => {
     expect(reply).toStartWith('Fixed in `abcdef1`: done');
   });
 
+  it('renderThreadReply never says fixed for a needs-decision', () => {
+    const result = { threadId: 1, action: 'needs-decision' as const, text: 'two ways', options: [{ label: 'A', detail: 'a' }, { label: 'B', detail: 'b' }] };
+    expect(renderThreadReply({ result, pushedSha: 'abc' })).toBe('Not changed: two ways');
+  });
+
   it('renderThreadReply declined and truncated', () => {
     expect(renderThreadReply({ result: { threadId: 1, action: 'declined', text: 'no' }, pushedSha: 'abc' })).toBe('Not changed: no');
     const long = renderThreadReply({ result: { threadId: 1, action: 'declined', text: 'x'.repeat(5000) }, pushedSha: 'abc' });

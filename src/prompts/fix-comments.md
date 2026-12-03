@@ -30,6 +30,13 @@ The pipeline commits, builds and tests your change after you stop.
 3. Where a thread cannot be fixed safely, **decline it rather than guess**, and
    say why in its `text`. A declined thread is a message to the humans reading
    the pull request.
+4. Where you find **two or more workable ways** to resolve a thread, and
+   choosing between them is a product or design call that is not yours, change
+   nothing for that thread and report it as `needs-decision` with two to four
+   `options`. Each option has a short `label` and a `detail` that says what
+   would change and what it costs. The administrator picks one and you get it
+   back as an instruction. Do not use this to avoid a plain fix, and do not
+   offer an option you would refuse to carry out.
 
 ## What you do not do
 
@@ -51,7 +58,11 @@ entry in `threads` for each chosen thread:
   "summary": "One or two sentences on what changed overall.",
   "threads": [
     { "threadId": 12, "action": "fixed", "text": "Renamed the parameter and updated both callers." },
-    { "threadId": 15, "action": "declined", "text": "The suggested change would break the posting codeunit's contract; left as is." }
+    { "threadId": 15, "action": "declined", "text": "The suggested change would break the posting codeunit's contract; left as is." },
+    { "threadId": 18, "action": "needs-decision", "text": "The dimensions are added back by a dependency, so the trim has no effect. There are two ways out.", "options": [
+      { "label": "Log directly", "detail": "Call Session.LogMessage from LogUsageEvent. The trim then holds, but the event loses the dependency's id prefix." },
+      { "label": "Keep all dimensions", "detail": "Remove the trim and make the test expect the full set." }
+    ] }
   ]
 }
 ```

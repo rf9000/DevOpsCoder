@@ -100,7 +100,7 @@ async function rebaseReview(
 function reviewThreads(input: Partial<PrFixInput>, cf: CommentFixOutput): PrFixReviewThread[] {
   const chosen = cf.threads.map((t): PrFixReviewThread => {
     const r = cf.results.find((x) => x.threadId === t.threadId);
-    return { ...t, result: r?.action ?? null, text: r?.text ?? null };
+    return { ...t, result: r?.action ?? null, text: r?.text ?? null, ...(r?.options ? { options: r.options } : {}) };
   });
   const dropped = cf.dropped.map((d): PrFixReviewThread => ({
     threadId: d.threadId,
