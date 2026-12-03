@@ -156,6 +156,7 @@ const envSchema = z.object({
   // Banking .cli-ruleset.json the team builds with). Comma-separated; applied
   // in order, so a later dir overrides a file from an earlier one.
   WORKTREE_OVERLAY_DIR: z.string().optional(),
+  REFERENCE_SOURCE_DIRS: z.string().optional(),
   // Worktree-relative ruleset passed to every `continia deploy` as --ruleset.
   CONTINIA_RULESET: z.string().optional(),
   // `continia deploy --sync-mode`. Unset → the CLI default (Synchronize), which
@@ -408,6 +409,9 @@ export function loadConfig(
     maxInLoopFixAttempts: p.MAX_INLOOP_FIX_ATTEMPTS,
     continiaTestTimeoutS: p.CONTINIA_TEST_TIMEOUT_S,
     skillsSourceDir: p.SKILLS_SOURCE_DIR,
+    ...(splitPaths(p.REFERENCE_SOURCE_DIRS ?? '').length > 0
+      ? { referenceSourceDirs: splitPaths(p.REFERENCE_SOURCE_DIRS ?? '') }
+      : {}),
     ...(splitPaths(p.WORKTREE_OVERLAY_DIR ?? '').length > 0
       ? { worktreeOverlayDirs: splitPaths(p.WORKTREE_OVERLAY_DIR ?? '') }
       : {}),

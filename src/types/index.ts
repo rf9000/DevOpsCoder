@@ -98,6 +98,12 @@ export interface AppConfig {
    * Unset → only the target repo's own committed skills are available. */
   skillsSourceDir?: string;
   /**
+   * Absolute dirs holding source the target repo depends on but does not
+   * contain (a checkout of a dependency app). The fix-comments agent may read
+   * them, never write them. Unset → reads stay in the worktree and the skills.
+   */
+  referenceSourceDirs?: string[];
+  /**
    * Dirs whose files worktree-setup copies into every worktree, in order,
    * keeping relative paths. For build files the repo does not track. Never a tracked
    * file — see applyWorktreeOverlay.

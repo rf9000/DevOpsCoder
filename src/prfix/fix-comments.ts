@@ -103,6 +103,12 @@ export interface FixCommentsRoots {
    * fixer's business.
    */
   skillsDir?: string;
+  /**
+   * `config.referenceSourceDirs`: checkouts of apps the target repo depends
+   * on. Readable, never writable. A relative entry is ignored, because it
+   * would resolve against whatever the process's working directory is.
+   */
+  referenceDirs?: string[];
 }
 
 export type FixCommentsToolVerdict = { behavior: 'allow' } | { behavior: 'deny'; message: string };
@@ -201,7 +207,11 @@ export function fixCommentsToolDecision(
   if (!FIX_COMMENTS_TOOL_SET.has(toolName)) {
     return { behavior: 'deny', message: `${toolName} is not available to the fix-comments agent` };
   }
-  const readRoots = [roots.worktree, ...(roots.skillsDir ? [join(roots.skillsDir, 'skills')] : [])];
+  const readRoots = [
+    roots.worktree,
+    ...(roots.skillsDir ? [join(roots.skillsDir, 'skills')] : []),
+    ...(roots.referenceDirs ?? []).filter((d) => isAbsolute(d)),
+  ];
   const str = (key: string): string | undefined => (typeof input[key] === 'string' ? (input[key] as string) : undefined);
   switch (toolName) {
     case 'Read': {
@@ -296,6 +306,8 @@ export interface BuildFixCommentsPromptArgs {
   /** The previous gate's, round > 1. */
   failure: string | null;
   skills: DiscoveredSkill[];
+  /** Absolute dirs of dependency source the fixer may read. */
+  referenceDirs?: string[];
 }
 
 /** A fence longer than any backtick run in `content`, so the content cannot close it. */
@@ -408,12 +420,25 @@ export function buildFixCommentsPrompt(a: BuildFixCommentsPromptArgs): string {
     for (const k of a.skills) s.push(`- **${k.name}**: ${k.description}`);
   }
 
+  const referenceDirs = (a.referenceDirs ?? []).filter((d) => isAbsolute(d));
+  if (referenceDirs.length > 0) {
+    s.push('\n## Dependency source (read-only)\n');
+    s.push(
+      'Source of apps this repository depends on but does not contain is checked out here. ' +
+        'Read it with Read, Grep and Glob (pass the directory as `path`) when a thread turns on what a dependency does. ' +
+        'You cannot change it, and it is the main branch, which may be newer than the version this repository builds against.\n',
+    );
+    for (const d of referenceDirs) s.push(`- ${codeSpan(d)}`);
+  }
+
   s.push('\n## Rules');
   s.push('- Fix only what the chosen threads ask for (and, after a failed verification, what the failure requires).');
   s.push('- Decline a thread rather than guess, and say why.');
   s.push('- Do not weaken or delete tests.');
   s.push(
-    '- You have no shell. Inspect with Read, Grep and Glob, using paths inside the working directory; ' +
+    '- You have no shell. Inspect with Read, Grep and Glob, using paths inside the working directory' +
+      (referenceDirs.length > 0 ? ' or the dependency source' : '') +
+      '; ' +
       "the PR's diff is above. The pipeline commits, builds and tests your change after you stop.",
   );
   s.push('- Never create or change anything under `.claude/` or `.git`, nor `CLAUDE.md` or `.mcp.json`.');
@@ -585,6 +610,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         instruction,
         failure: previousGate?.failure ?? null,
         skills: deps.discoveredSkills,
+        ...(prfix.app.referenceSourceDirs ? { referenceDirs: prfix.app.referenceSourceDirs } : {}),
       });
       const canUseTool = composeCanUseTool([
         createPathEscapeFilter(path),
@@ -592,6 +618,7 @@ export function createFixCommentsStage(deps: FixCommentsStageDeps): Stage {
         createConfinementFilter({
           worktree: path,
           ...(prfix.app.skillsSourceDir ? { skillsDir: prfix.app.skillsSourceDir } : {}),
+          ...(prfix.app.referenceSourceDirs ? { referenceDirs: prfix.app.referenceSourceDirs } : {}),
         }),
       ]);
       const cost = createCostTracker(state);

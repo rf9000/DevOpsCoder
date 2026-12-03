@@ -1083,6 +1083,46 @@ describe('fixCommentsToolDecision confinement', () => {
   const decide = (tool: string, input: Record<string, unknown>) =>
     fixCommentsToolDecision(tool, input, { worktree: wt, skillsDir }).behavior;
 
+  it('a reference source dir is readable but never writable, and its .git stays closed', () => {
+    const ref = join(base, 'core-extension');
+    mkdirSync(join(ref, 'src'), { recursive: true });
+    mkdirSync(join(ref, '.git'));
+    writeFileSync(join(ref, 'src', 'Telemetry.Codeunit.al'), 'x');
+    writeFileSync(join(ref, '.git', 'config'), 'x');
+    const d = (tool: string, input: Record<string, unknown>, referenceDirs: string[] = [ref]) =>
+      fixCommentsToolDecision(tool, input, { worktree: wt, skillsDir, referenceDirs }).behavior;
+    const file = join(ref, 'src', 'Telemetry.Codeunit.al');
+    expect(d('Read', { file_path: file })).toBe('allow');
+    expect(d('Grep', { pattern: 'x', path: ref })).toBe('allow');
+    expect(d('Glob', { pattern: '**/*.al', path: ref })).toBe('allow');
+    expect(d('Edit', { file_path: file })).toBe('deny');
+    expect(d('Write', { file_path: join(ref, 'new.al') })).toBe('deny');
+    expect(d('Read', { file_path: join(ref, '.git', 'config') })).toBe('deny');
+    expect(d('Read', { file_path: join(out, 'auth.json') })).toBe('deny');
+    // Without the setting, and with a relative entry, the dir stays closed.
+    expect(decide('Read', { file_path: file })).toBe('deny');
+    expect(d('Read', { file_path: join(out, 'auth.json') }, ['../out'])).toBe('deny');
+  });
+
+  it('the prompt names the reference source dirs only when some are set', () => {
+    const args = {
+      prId: 1,
+      prTitle: 't',
+      worktreePath: wt,
+      threads: [],
+      results: [],
+      diff: '',
+      round: 1,
+      instruction: null,
+      failure: null,
+      skills: [],
+    };
+    expect(buildFixCommentsPrompt(args)).not.toContain('Dependency source');
+    const p = buildFixCommentsPrompt({ ...args, referenceDirs: [join(base, 'core-extension')] });
+    expect(p).toContain('## Dependency source (read-only)');
+    expect(p).toContain(join(base, 'core-extension'));
+  });
+
   it('Read inside the worktree is allowed, relative or absolute', () => {
     expect(decide('Read', { file_path: join(wt, 'src', 'a.al') })).toBe('allow');
     expect(decide('Read', { file_path: 'src/a.al' })).toBe('allow');
