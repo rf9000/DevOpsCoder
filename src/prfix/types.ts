@@ -72,7 +72,30 @@ export interface CommentFixOutput {
   verdict: 'green' | 'red' | null;
   /** The next round to run; set by the caller, consumed by fix-comments. Absent for round 1. */
   pending?: { by: string; instruction: string | null };
+  /**
+   * The check of the PR's own title and description against the green head.
+   * Absent: this head has not been checked (or the check failed). Null: checked,
+   * the text still holds. Cleared whenever a gate judges a head.
+   */
+  description?: DescriptionProposal | null;
+  /** Set by approve: the admin ticked "Update description". */
+  updateDescription?: boolean;
 }
+
+/** New PR text proposed after a fix made the old text untrue. */
+export interface DescriptionProposal {
+  /** The PR's text when the proposal was made; the update is skipped when it has changed since. */
+  basedOn: { title: string; description: string };
+  /** The whole new title (equal to `basedOn.title` when only the description changes). */
+  title: string;
+  /** The whole new description. */
+  description: string;
+  /** One or two sentences: what the fix made untrue. */
+  reason: string;
+}
+
+/** What `update-description` did after the push; `state.outputs.descriptionUpdate`. */
+export type DescriptionUpdate = 'updated' | 'skipped' | 'failed';
 
 function commentFixOf(outputs: Record<string, unknown>): CommentFixOutput | undefined {
   return outputs.commentFix as CommentFixOutput | undefined;
@@ -242,6 +265,12 @@ export interface PrFixReview {
    * `rounds[].error`.
    */
   failure?: string | null;
+  /**
+   * Comment job, green head only: new PR text the fix calls for, next to the
+   * text it would replace. Absent when the text still holds. Applied after the
+   * push only when the approver asks for it.
+   */
+  description?: { currentTitle: string; currentDescription: string; title: string; description: string; reason: string };
 }
 
 export interface PrFixOutcome {
@@ -263,6 +292,8 @@ export interface PrFixOutcome {
   dropped?: DroppedThread[];
   /** Comment job: every round, with its gate, so an ended job's history line keeps them. */
   rounds?: FixRound[];
+  /** Set when an approved push was asked to update the PR's title and description. */
+  descriptionUpdate?: DescriptionUpdate;
 }
 
 /** The PR branch already contains its target; nothing to rebase. */

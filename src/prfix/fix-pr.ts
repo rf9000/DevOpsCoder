@@ -34,6 +34,7 @@ import {
   RoundAbandonedError,
   UnresolvedConflictError,
   type CommentFixOutput,
+  type DescriptionUpdate,
   type GateSummary,
   type PrFixInput,
   type PrFixOutcome,
@@ -76,6 +77,12 @@ export interface FixPrDeps {
   rebase?: boolean;
   /** Who queued the job: round 1's `by`. */
   triggeredBy?: string;
+  /**
+   * Checks the PR's title and description against a comment job's green head
+   * and stores a proposal in `commentFix.description` (`proposeDescription`).
+   * Best-effort; absent turns the check off.
+   */
+  proposeDescription?: (state: PipelineState) => Promise<void>;
 }
 
 /** A fresh, lazily connecting Ninja client per call, from the fix-pr config. */
@@ -283,10 +290,16 @@ function loadHeld(deps: FixPrDeps): PipelineState {
  * consumed, so it stays held. The ending (comment, ID release, cleanup)
  * follows the same rules as `fixPr`.
  */
-export async function approvePrFix(deps: FixPrDeps & { finishStages: Stage[] }): Promise<PrFixOutcome> {
+export async function approvePrFix(
+  deps: FixPrDeps & { finishStages: Stage[]; /** The approver ticked "Update description". */ updateDescription?: boolean },
+): Promise<PrFixOutcome> {
   const state = loadHeld(deps);
   if (isCommentJob(state.outputs) && (state.outputs.commentFix as CommentFixOutput).verdict !== 'green') {
     throw new Error(`PR ${deps.pullRequestId}: the gate is not green; not pushed`);
+  }
+  // `update-description` reads the approver's choice from the state, after the push.
+  if (isCommentJob(state.outputs)) {
+    (state.outputs.commentFix as CommentFixOutput).updateDescription = deps.updateDescription === true;
   }
   // A held result is approved once: whatever happens next consumes it.
   delete state.outputs[AWAITING_APPROVAL_KEY];
@@ -397,6 +410,7 @@ function buildOutcome(
     costUsd: (outputs.cost as PipelineCostInfo | undefined)?.total ?? 0,
     error,
     ...(cf ? { threads: cf.results, dropped: cf.dropped, rounds: cf.rounds } : {}),
+    ...(typeof outputs.descriptionUpdate === 'string' ? { descriptionUpdate: outputs.descriptionUpdate as DescriptionUpdate } : {}),
   };
 }
 
@@ -603,6 +617,15 @@ async function endCommentRun(
     deps.logger.info(`fix-pr: PR ${deps.pullRequestId} gate red after a fix; automatic round ${cf.rounds.length + 1}`);
     return 'again';
   }
+  if (gate.verdict === 'green' && deps.proposeDescription) {
+    // Best-effort by contract, and guarded again here: a green head must hold whatever this does.
+    try {
+      await deps.proposeDescription(state);
+    } catch (descErr) {
+      delete cf.description;
+      deps.logger.warn(`fix-pr: PR ${deps.pullRequestId} description check threw :: ${redactPat(messageOf(descErr), pat)}`);
+    }
+  }
   return holdComment(deps, state);
 }
 
@@ -611,6 +634,8 @@ function recordGate(state: PipelineState, cf: CommentFixOutput, gate: GateSummar
   const last = cf.rounds.at(-1);
   if (last) last.gate = { ...gate, failure: gate.failure === null ? null : redactPat(gate.failure, pat) };
   cf.verdict = gate.verdict;
+  // A proposal belongs to the head it was made for; a new verdict means a new head or a new gate run.
+  delete cf.description;
   delete state.terminalError;
 }
 

@@ -66,6 +66,17 @@ export async function buildReview(
     review.rounds = cf.rounds;
     review.fixDiff = cf.headBeforeFix ? await diff(() => git.diff(wt.path, cf.headBeforeFix, cf.headSha || newHead)) : '';
     review.failure = reviewFailure(cf, failure);
+    // Only for a green head: the proposal was made for it, and nothing else can be approved.
+    if (cf.verdict === 'green' && cf.description) {
+      const d = cf.description;
+      review.description = {
+        currentTitle: d.basedOn.title,
+        currentDescription: d.basedOn.description,
+        title: d.title,
+        description: d.description,
+        reason: d.reason,
+      };
+    }
   }
   return review;
 }

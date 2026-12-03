@@ -29,15 +29,17 @@ import {
   UnresolvedConflictError,
   type CommentFixOutput,
   type ConflictResolution,
+  type DescriptionProposal,
   type PrFixInput,
   type RebaseOutput,
   type ThreadSnapshot,
 } from '../../src/prfix/types.ts';
 import { HeadMovedError } from '../../src/suggestions/suggestion-git.ts';
-import { CostExceededError, VerificationFailedError, type PullRequestDetails } from '../../src/types/index.ts';
+import { CostExceededError, VerificationFailedError, type PipelineState, type PullRequestDetails } from '../../src/types/index.ts';
+import { createUpdateDescriptionStage } from '../../src/prfix/pr-description.ts';
 import type { Stage } from '../../src/pipeline/stage.ts';
 import { createInitialState } from '../../src/pipeline/orchestrator.ts';
-import type { AdoClient } from '../../src/sdk/azure-devops-client.ts';
+import type { AdoClient, PullRequestUpdater } from '../../src/sdk/azure-devops-client.ts';
 import { PipelineStateStore } from '../../src/state/state-store.ts';
 import { makeTestConfig } from '../helpers/app-config.ts';
 
@@ -1060,6 +1062,109 @@ describe('fix-pr comment jobs', () => {
     expect(typeof heldSince(store)).toBe('string');
     expect(cfOf(store).verdict).toBe('green');
     expect((store.load(PR_ID)?.outputs.prFixInput as PrFixInput).threads).toEqual([{ threadId: 7 }]);
+  });
+
+  describe('PR title and description', () => {
+    const proposalFor = (title: string): DescriptionProposal => ({
+      basedOn: { title: PR.title, description: '' },
+      title,
+      description: 'new text',
+      reason: 'the fix removed the trim',
+    });
+    /** A held job whose description check stores `proposal` (or throws). */
+    async function described(store: PipelineStateStore, gateSteps: ('green' | Error)[], check: (s: PipelineState) => Promise<void>) {
+      const calls: string[] = [];
+      const r = makeCommentDeps(store, {
+        calls,
+        commentFixAttempts: 0,
+        stages: [cIntake, worktree, fixComments(['commit'], calls), env, gate(gateSteps, calls)],
+      });
+      const proposeDescription = mock(check);
+      const deps = { ...r.deps, proposeDescription };
+      return { ...r, deps, proposeDescription, o: await fixPr(deps) };
+    }
+    const storing = (p: DescriptionProposal | null) => async (s: PipelineState) => {
+      (s.outputs.commentFix as CommentFixOutput).description = p;
+    };
+
+    it('a green hold checks the description once and shows the proposal in the review', async () => {
+      const store = newStore();
+      const r = await described(store, ['green'], storing(proposalFor('New title')));
+      expect(r.proposeDescription).toHaveBeenCalledTimes(1);
+      expect(r.o.status).toBe('awaiting-approval');
+      expect(r.o.review?.description).toEqual({
+        currentTitle: PR.title,
+        currentDescription: '',
+        title: 'New title',
+        description: 'new text',
+        reason: 'the fix removed the trim',
+      });
+      expect(cfOf(store).description?.title).toBe('New title');
+    });
+
+    it('a red hold makes no check, and a check that throws still holds green without a proposal', async () => {
+      const red = await described(newStore(), [vfe()], storing(proposalFor('x')));
+      expect(red.proposeDescription).not.toHaveBeenCalled();
+      expect(red.o.review).not.toHaveProperty('description');
+
+      const store = newStore();
+      const thrown = await described(store, ['green'], async (s) => {
+        (s.outputs.commentFix as CommentFixOutput).description = proposalFor('half written');
+        throw new Error(`boom ${PAT}`);
+      });
+      expect(thrown.o).toMatchObject({ status: 'awaiting-approval', error: null });
+      expect(thrown.o.review?.verdict).toBe('green');
+      expect(thrown.o.review).not.toHaveProperty('description');
+      expect(cfOf(store)).not.toHaveProperty('description');
+    });
+
+    it('a later round drops the proposal of the head it replaced', async () => {
+      const store = newStore();
+      const r = await described(store, ['green'], storing(proposalFor('New title')));
+      const calls: string[] = [];
+      const round = makeCommentDeps(store, { calls });
+      const o = await retryPrFix({
+        ...round.deps,
+        roundStages: [fixComments(['commit'], calls), env, gate([vfe()], calls)],
+        by: 'rf',
+        instruction: 'again',
+        proposeDescription: r.proposeDescription,
+      });
+      expect(o.review?.verdict).toBe('red');
+      expect(o.review).not.toHaveProperty('description');
+      expect(cfOf(store)).not.toHaveProperty('description');
+      expect(r.proposeDescription).toHaveBeenCalledTimes(1);
+    });
+
+    it('approve records the approver\'s choice, and the update runs after the push only when asked', async () => {
+      for (const ask of [true, false]) {
+        const store = newStore();
+        const r = await described(store, ['green'], storing(proposalFor('New title')));
+        const updatePullRequest = mock(async (_r: string, _id: number, _c: { title?: string; description?: string }) => {});
+        const ado = { getPullRequest: r.getPullRequest, updatePullRequest } as unknown as AdoClient & PullRequestUpdater;
+        const order: string[] = [];
+        r.pushPlain.mockImplementation(async () => {
+          order.push('push');
+        });
+        updatePullRequest.mockImplementation(async () => {
+          order.push('update');
+        });
+        const o = await approvePrFix({
+          ...r.deps,
+          finishStages: [...r.finishStages, createUpdateDescriptionStage({ ado })],
+          updateDescription: ask,
+        });
+        expect(o.status).toBe('comments-fixed');
+        if (ask) {
+          expect(order).toEqual(['push', 'update']);
+          expect(updatePullRequest.mock.calls[0]?.slice(0, 3)).toEqual(['test-repo', PR_ID, { title: 'New title', description: 'new text' }]);
+          expect(o.descriptionUpdate).toBe('updated');
+        } else {
+          expect(updatePullRequest).not.toHaveBeenCalled();
+          expect(o).not.toHaveProperty('descriptionUpdate');
+        }
+      }
+    });
   });
 
   it('a comment job with a red gate after a fix commit holds red and keeps the environment', async () => {

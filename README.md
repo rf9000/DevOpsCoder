@@ -166,6 +166,7 @@ Settings:
 | `STAGE_TIMEOUT_MS_RENUMBER_COLLISIONS` | max(300000, 10 × `NINJA_CALL_TIMEOUT_MS`) | Timeout of the whole `renumber-collisions` stage |
 | `PRFIX_APPROVAL_TTL_HOURS` | 24 | Dashboard runs only: hours an approval may wait before it is rejected automatically |
 | `PRFIX_COMMENT_FIX_ATTEMPTS` | 1 | Comment jobs only: automatic fix rounds after a red gate on the first run; `0` turns them off |
+| `PRFIX_DESCRIPTION_CHECK` | true | Comment jobs only: after a green gate, check whether the PR's title and description still hold and propose new text. The admin sees it in the review; it is written after the push only when `POST /approve` carries `updateDescription: true`. One extra LLM call per green round, billed to `pr-description` |
 | `FIX_COMMENTS_MAX_TURNS` | `CODER_MAX_TURNS` | Turn limit of one `fix-comments` call |
 | `CLAUDE_MODEL_FIX_COMMENTS` | `CLAUDE_MODEL` | `fix-comments` model |
 | `CLAUDE_EFFORT_FIX_COMMENTS` | `CLAUDE_EFFORT` | `fix-comments` effort |

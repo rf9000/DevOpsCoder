@@ -67,6 +67,21 @@ export interface AdoClient {
   ): Promise<ActivePullRequest[]>;
 }
 
+/**
+ * The one write to a pull request's own text. Kept off `AdoClient` so that
+ * only the code that is meant to rewrite a title or description can: fix-pr's
+ * `update-description` stage, after the admin approved the new text.
+ */
+export interface PullRequestUpdater {
+  /** Replaces the title and/or the description of one pull request. */
+  updatePullRequest(
+    repositoryName: string,
+    pullRequestId: number,
+    change: { title?: string; description?: string },
+    opts?: { signal?: AbortSignal },
+  ): Promise<void>;
+}
+
 const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000];
 
 function normalizePrStatus(status: string | undefined): PullRequestStatus {
@@ -102,7 +117,7 @@ export function createAdoClient(
   config: AppConfig,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch.bind(globalThis),
   retryDelaysMs: number[] = DEFAULT_RETRY_DELAYS_MS,
-): AdoClient {
+): AdoClient & PullRequestUpdater {
   async function adoFetch(path: string, init?: RequestInit): Promise<Response> {
     const url = `${config.orgUrl}${path}`;
     const headers = new Headers(init?.headers ?? {});
@@ -386,6 +401,7 @@ export function createAdoClient(
         pullRequestId?: number;
         status?: string;
         title?: string;
+        description?: string;
         sourceRefName?: string;
         targetRefName?: string;
         lastMergeSourceCommit?: { commitId?: string };
@@ -403,12 +419,33 @@ export function createAdoClient(
         id: r.pullRequestId ?? pullRequestId,
         status: normalizePrStatus(r.status),
         title: r.title ?? '',
+        description: r.description ?? '',
         sourceRefName: r.sourceRefName ?? '',
         targetRefName: r.targetRefName ?? '',
         headCommit,
         isDraft: r.isDraft ?? false,
         url: r.url ?? '',
       };
+    },
+
+    async updatePullRequest(
+      repositoryName: string,
+      pullRequestId: number,
+      change: { title?: string; description?: string },
+      opts: { signal?: AbortSignal } = {},
+    ): Promise<void> {
+      if (change.title === undefined && change.description === undefined) return;
+      await adoFetchWithRetry<unknown>(
+        `/${encodeURIComponent(config.project)}/_apis/git/repositories/${encodeURIComponent(repositoryName)}/pullrequests/${pullRequestId}?api-version=7.1`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            ...(change.title !== undefined ? { title: change.title } : {}),
+            ...(change.description !== undefined ? { description: change.description } : {}),
+          }),
+          signal: opts.signal,
+        },
+      );
     },
 
     async listActivePullRequests(

@@ -38,6 +38,8 @@ const queueBody = prBody.extend({
 
 const retryBody = prBody.extend({ instruction: instructionField.optional() });
 
+const approveBody = prBody.extend({ updateDescription: z.boolean().optional() });
+
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
 
 const user = (req: Request): string => req.headers.get('x-remote-user') || 'unknown';
@@ -130,10 +132,16 @@ export function createControlHandler(deps: ControlDeps): (req: Request) => Promi
       return answer(worker.requestRetry(pr.prId, user(req), instruction), () => json({ ok: true }, 202));
     }
 
+    if (pathname === '/approve') {
+      const pr = await readPr(req, worker, approveBody);
+      if (pr instanceof Response) return pr;
+      // The push runs ahead of queued jobs but not at once: accepted, not done.
+      const opts = { updateDescription: pr.data.updateDescription === true };
+      return answer(worker.requestApprove(pr.prId, user(req), opts), () => json({ ok: true }, 202));
+    }
+
     const pr = await readPr(req, worker, prBody);
     if (pr instanceof Response) return pr;
-    // The push runs ahead of queued jobs but not at once: accepted, not done.
-    if (pathname === '/approve') return answer(worker.requestApprove(pr.prId, user(req)), () => json({ ok: true }, 202));
     return answer(worker.requestReject(pr.prId, user(req)), () => json({ ok: true }));
   };
 

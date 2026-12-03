@@ -2,7 +2,8 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import type { Stage } from '../pipeline/stage.ts';
 import type { AppConfig, PipelineState, ReviewerOutput } from '../types/index.ts';
-import type { AdoClient } from '../sdk/azure-devops-client.ts';
+import type { AdoClient, PullRequestUpdater } from '../sdk/azure-devops-client.ts';
+import { createUpdateDescriptionStage } from '../prfix/pr-description.ts';
 import type { Logger } from '../utils/logger.ts';
 import type { AgentRunner, CanUseToolFn } from '../pipeline/agent-stage.ts';
 import type { PipelineContext } from '../pipeline/stage.ts';
@@ -466,7 +467,14 @@ function buildPrFixPushStages(deps: Pick<PrFixPipelineDeps, 'ado' | 'git' | 'kee
  * `reply-threads` runs only for a pushed comment job (its `canRun`).
  */
 export function buildPrFixFinishStages(deps: Pick<PrFixPipelineDeps, 'ado' | 'git' | 'keepEnv'>): Stage[] {
-  return [...buildPrFixPushStages(deps), createReplyThreadsStage({ ado: deps.ado })];
+  return [
+    ...buildPrFixPushStages(deps),
+    createReplyThreadsStage({ ado: deps.ado }),
+    // Only a client that can write a PR's text gets the stage (the CLI's and the watcher's do).
+    ...('updatePullRequest' in deps.ado
+      ? [createUpdateDescriptionStage({ ado: deps.ado as AdoClient & PullRequestUpdater })]
+      : []),
+  ];
 }
 
 function prFixSkills(deps: PrFixPipelineDeps): DiscoveredSkill[] {

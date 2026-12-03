@@ -1,5 +1,9 @@
+import { readFileSync } from 'fs';
 import { join } from 'path';
 import type { Stage } from '../pipeline/stage.ts';
+import { createClaudeAgentRunner } from '../services/claude-agent-runner.ts';
+import type { PipelineState } from '../types/index.ts';
+import { proposeDescription as proposeDescriptionFor, type ProposeDescriptionDeps } from './pr-description.ts';
 import { createAdoClient } from '../sdk/azure-devops-client.ts';
 import { createContiniaCli } from '../services/continia-cli.ts';
 import { buildPrFixFinishStages, buildPrFixPipeline, buildPrFixRoundStages } from '../services/pipeline-builder.ts';
@@ -11,7 +15,12 @@ import { ninjaFactoryFor, type FixPrDeps } from './fix-pr.ts';
 import { createPrFixGit } from './prfix-git.ts';
 
 /** What every fix-pr run of one process shares; the per-run fields come from the caller. */
-export type PrFixSharedDeps = Pick<FixPrDeps, 'prfix' | 'logger' | 'ado' | 'git' | 'continiaCli' | 'store' | 'ninja'>;
+export type PrFixSharedDeps = Pick<
+  FixPrDeps,
+  'prfix' | 'logger' | 'ado' | 'git' | 'continiaCli' | 'store' | 'ninja' | 'proposeDescription'
+>;
+
+const PR_DESCRIPTION_PROMPT_PATH = `${import.meta.dir}/../prompts/pr-description.md`;
 
 export interface PrFixRuntime {
   deps: PrFixSharedDeps;
@@ -40,8 +49,24 @@ export function createPrFixRuntime(args: { prfix: PrFixConfig; logger: Logger; g
   const continiaCli = createContiniaCli({ config, onRetry: (message) => logger.warn(message) });
   const ninja = ninjaFactoryFor(prfix);
   const store = new PipelineStateStore(join(config.stateDir, 'prfix'));
+  // The runner and the prompt are made on first use: most runs never reach a green comment hold.
+  let describe: ProposeDescriptionDeps | undefined;
+  const proposeDescription =
+    prfix.descriptionCheck === false
+      ? undefined
+      : (state: PipelineState) => {
+          describe ??= {
+            prfix,
+            runner: createClaudeAgentRunner({ config, logger }),
+            ado,
+            git,
+            logger,
+            promptTemplate: readFileSync(PR_DESCRIPTION_PROMPT_PATH, 'utf-8'),
+          };
+          return proposeDescriptionFor(describe, state);
+        };
   return {
-    deps: { prfix, logger, ado, git, continiaCli, store, ninja },
+    deps: { prfix, logger, ado, git, continiaCli, store, ninja, ...(proposeDescription ? { proposeDescription } : {}) },
     pipeline: ({ keepEnv, holdBeforePush, commentJob }) =>
       buildPrFixPipeline({
         prfix,

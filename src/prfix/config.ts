@@ -28,6 +28,12 @@ export interface PrFixConfig {
    * comment fixing itself, and rounds the admin requests, still run.
    */
   commentFixAttempts: number;
+  /**
+   * After a comment fix passes the gate, check whether the PR's title and
+   * description still hold and propose new text (`PRFIX_DESCRIPTION_CHECK`,
+   * default on). Absent counts as on.
+   */
+  descriptionCheck?: boolean;
 }
 
 const DEFAULT_NINJA_MCP_COMMAND = 'npx -y @vjeko.com/al-object-id-ninja-mcp@1.0.2';
@@ -63,6 +69,7 @@ const knobSchema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.coerce.number().int().min(0).default(1),
   ),
+  PRFIX_DESCRIPTION_CHECK: boolFlag(true),
 });
 
 /**
@@ -138,6 +145,7 @@ export function loadPrFixConfig(env: Record<string, string | undefined>): PrFixC
     ninjaCallTimeoutMs: k.NINJA_CALL_TIMEOUT_MS,
     approvalTtlHours: k.PRFIX_APPROVAL_TTL_HOURS,
     commentFixAttempts: k.PRFIX_COMMENT_FIX_ATTEMPTS,
+    descriptionCheck: k.PRFIX_DESCRIPTION_CHECK,
     ...(k.NINJA_GIT_EMAIL
       ? { ninjaGitIdentity: { email: k.NINJA_GIT_EMAIL, ...(k.NINJA_GIT_NAME ? { name: k.NINJA_GIT_NAME } : {}) } }
       : {}),

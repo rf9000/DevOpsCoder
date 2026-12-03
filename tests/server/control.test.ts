@@ -123,8 +123,8 @@ function fakeWorker(results: Partial<Record<'enqueue' | 'unqueue' | 'approve' | 
       calls.push(`unqueue ${prId}`);
       return results.unqueue ?? ok;
     },
-    requestApprove: (prId, user) => {
-      calls.push(`approve ${prId} ${user}`);
+    requestApprove: (prId, user, opts) => {
+      calls.push(`approve ${prId} ${user}${opts?.updateDescription ? ' +description' : ''}`);
       return results.approve ?? ok;
     },
     requestReject: (prId, user) => {
@@ -231,6 +231,16 @@ describe('control handler: PR fixer', () => {
     const reject = await handler(send('POST', '/reject', { repo: 'Banking', prId: 6 }, { 'X-Remote-User': 'kj' }));
     expect(reject.status).toBe(200);
     expect(calls).toEqual(['approve 5 rf', 'reject 6 kj']);
+  });
+
+  test('approve passes updateDescription only when it is true, and rejects a value that is not a boolean', async () => {
+    const { worker, calls } = fakeWorker();
+    const handler = createControlHandler({ prFix: worker });
+    const post = (extra: object) => handler(send('POST', '/approve', { repo: 'Banking', prId: 5, ...extra }, { 'X-Remote-User': 'rf' }));
+    expect((await post({ updateDescription: true })).status).toBe(202);
+    expect((await post({ updateDescription: false })).status).toBe(202);
+    expect((await post({ updateDescription: 'yes' })).status).toBe(400);
+    expect(calls).toEqual(['approve 5 rf +description', 'approve 5 rf']);
   });
 
   test('approve unknown PR is 404', async () => {

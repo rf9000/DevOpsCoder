@@ -108,8 +108,8 @@ async function harness(overrides: Partial<PrFixWorkerDeps> = {}, load = true): P
       return threadList.value;
     },
     isHeld: (prId) => held.has(prId),
-    approve: async (prId) => {
-      calls.push(`approve ${prId}`);
+    approve: async (prId, opts) => {
+      calls.push(`approve ${prId}${opts.updateDescription ? ' +description' : ''}`);
       return outcome(prId, results.approve);
     },
     reject: async (prId) => {
@@ -264,6 +264,21 @@ describe('createPrFixWorker', () => {
 
     await finishJob(h, 1, 'rebased');
     expect(h.calls).toEqual(['job 1', 'job 2', 'approve 1', 'job 3']);
+  });
+
+  test('approve carries updateDescription to the run only when asked', async () => {
+    const h = await harness();
+    h.worker.enqueue(1, 'u');
+    await finishJob(h, 0, 'awaiting-approval');
+    await settle(h);
+    h.worker.requestApprove(1, 'boss', { updateDescription: true });
+    await settle(h);
+    h.worker.enqueue(2, 'u');
+    await finishJob(h, 1, 'awaiting-approval');
+    await settle(h);
+    h.worker.requestApprove(2, 'boss');
+    await settle(h);
+    expect(h.calls.filter((c) => c.startsWith('approve'))).toEqual(['approve 1 +description', 'approve 2']);
   });
 
   test('approve writes history with approvedBy and drops the pending item', async () => {

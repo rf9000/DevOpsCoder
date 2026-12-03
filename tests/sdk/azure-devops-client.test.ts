@@ -83,6 +83,7 @@ describe('createAdoClient', () => {
           pullRequestId: 7,
           status: 'active',
           title: 'T',
+          description: 'D',
           sourceRefName: 'refs/heads/feat/x',
           targetRefName: 'refs/heads/main',
           lastMergeSourceCommit: { commitId: 'abc' },
@@ -95,6 +96,7 @@ describe('createAdoClient', () => {
         id: 7,
         status: 'active',
         title: 'T',
+        description: 'D',
         sourceRefName: 'refs/heads/feat/x',
         targetRefName: 'refs/heads/main',
         headCommit: 'abc',
@@ -104,6 +106,21 @@ describe('createAdoClient', () => {
       expect(calls[0]!.url).toBe(
         'https://dev.azure.com/my-org/my-project/_apis/git/repositories/My%20Repo/pullrequests/7?api-version=7.1',
       );
+    });
+
+    it('updatePullRequest PATCHes only the fields given, and sends nothing for an empty change', async () => {
+      const fetchImpl = setupFetch([jsonResponse(200, {}), jsonResponse(200, {})]);
+      const client = createAdoClient(makeConfig(), fetchImpl);
+      await client.updatePullRequest('My Repo', 7, {});
+      expect(calls).toHaveLength(0);
+      await client.updatePullRequest('My Repo', 7, { title: 'New' });
+      expect(calls[0]!.url).toBe(
+        'https://dev.azure.com/my-org/my-project/_apis/git/repositories/My%20Repo/pullrequests/7?api-version=7.1',
+      );
+      expect(calls[0]!.init?.method).toBe('PATCH');
+      expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ title: 'New' });
+      await client.updatePullRequest('My Repo', 7, { title: 'New', description: '' });
+      expect(JSON.parse(String(calls[1]!.init?.body))).toEqual({ title: 'New', description: '' });
     });
 
     it('throws when lastMergeSourceCommit is missing', async () => {

@@ -752,6 +752,8 @@ export interface PullRequestDetails {
   id: number;
   status: PullRequestStatus;
   title: string;
+  /** The PR's description; absent where the source does not carry it (the list call). */
+  description?: string;
   /** `refs/heads/...` */
   sourceRefName: string;
   /** `refs/heads/...` */

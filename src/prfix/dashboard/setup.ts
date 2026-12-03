@@ -161,7 +161,7 @@ export function createDashboardPrFixer(deps: DashboardPrFixerDeps): DashboardPrF
       const state = runtime.deps.store.loadOrThrow(prId);
       return typeof state?.outputs.awaitingApprovalSince === 'string';
     },
-    approve: (pullRequestId) => {
+    approve: (pullRequestId, opts) => {
       const rt = need();
       return approvePrFix({
         ...rt.deps,
@@ -170,6 +170,7 @@ export function createDashboardPrFixer(deps: DashboardPrFixerDeps): DashboardPrF
         pullRequestId,
         keepEnv: false,
         abortFlag: deps.abortFlag,
+        updateDescription: opts.updateDescription,
       });
     },
     reject: (pullRequestId) => {

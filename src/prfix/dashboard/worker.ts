@@ -30,7 +30,7 @@ export interface PrFixWorkerDeps {
    * state file cannot be read): the worker then keeps the job as if held.
    */
   isHeld: (prId: number) => boolean;
-  approve: (prId: number) => Promise<PrFixOutcome>;
+  approve: (prId: number, opts: { updateDescription: boolean }) => Promise<PrFixOutcome>;
   reject: (prId: number) => Promise<PrFixOutcome>;
   cleanupInterrupted: (prId: number) => Promise<void>;
   ttlHours: number;
@@ -66,7 +66,8 @@ export interface PrFixStatusView {
 export interface PrFixWorker {
   enqueue(prId: number, user: string, opts?: { threads?: ThreadChoice[]; rebase?: boolean }): WorkerResult;
   unqueue(prId: number): WorkerResult;
-  requestApprove(prId: number, user: string): WorkerResult;
+  /** `updateDescription`: also write the review's proposed PR title and description after the push. */
+  requestApprove(prId: number, user: string, opts?: { updateDescription?: boolean }): WorkerResult;
   requestReject(prId: number, user: string): WorkerResult;
   /** Another round on a held comment job, optionally with a fresh instruction. */
   requestRetry(prId: number, user: string, instruction: string | null): WorkerResult;
@@ -87,6 +88,8 @@ interface Decision {
   user: string;
   /** Retry only: the admin's note for the round. */
   instruction?: string | null;
+  /** Approve only: also write the proposed PR title and description after the push. */
+  updateDescription?: boolean;
 }
 
 interface Phase {
@@ -226,7 +229,7 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     try {
       outcome =
         decision.kind === 'approve'
-          ? await deps.approve(decision.prId)
+          ? await deps.approve(decision.prId, { updateDescription: decision.updateDescription === true })
           : retry
             ? await deps.retry(decision.prId, decision.user, decision.instruction ?? null, onProgress)
             : await deps.reject(decision.prId);
@@ -336,7 +339,13 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     inFlight = run(() => runQueuedJob(head));
   }
 
-  function requestDecision(kind: Decision['kind'], prId: number, user: string, instruction?: string | null): WorkerResult {
+  function requestDecision(
+    kind: Decision['kind'],
+    prId: number,
+    user: string,
+    instruction?: string | null,
+    updateDescription?: boolean,
+  ): WorkerResult {
     const item = store.pending().find((p) => p.prId === prId);
     if (!item) return { ok: false, code: 404, error: `PR ${prId} is not awaiting approval` };
     if (kind === 'approve' && item.review.verdict === 'red') return { ok: false, code: 409, error: 'gate is red' };
@@ -350,7 +359,13 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
     if (kind === 'retry' && deps.wiRunningForPr(prId)) {
       return { ok: false, code: 409, error: 'a work item is running on this PR' };
     }
-    decisions.unshift({ kind, prId, user, ...(kind === 'retry' ? { instruction: instruction ?? null } : {}) });
+    decisions.unshift({
+      kind,
+      prId,
+      user,
+      ...(kind === 'retry' ? { instruction: instruction ?? null } : {}),
+      ...(kind === 'approve' && updateDescription === true ? { updateDescription: true } : {}),
+    });
     tick();
     return { ok: true };
   }
@@ -391,7 +406,7 @@ export function createPrFixWorker(deps: PrFixWorkerDeps): PrFixWorker {
       return { ok: true };
     },
 
-    requestApprove: (prId, user) => requestDecision('approve', prId, user),
+    requestApprove: (prId, user, opts) => requestDecision('approve', prId, user, undefined, opts?.updateDescription === true),
     requestReject: (prId, user) => requestDecision('reject', prId, user),
     requestRetry: (prId, user, instruction) => requestDecision('retry', prId, user, instruction),
 
