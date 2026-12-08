@@ -196,6 +196,14 @@ describe('createContiniaCli', () => {
     ]);
   });
 
+  it('installAppById passes a required version as --app-version', async () => {
+    const { cli, calls } = makeCli([ok('{}')]);
+    await cli.installAppById('env-1', 'id-connector', { ...opts, appVersion: '30.0.0.0' });
+    expect(calls[0]?.argv.slice(1)).toEqual([
+      'deps', 'install-by-id', 'env-1', 'id-connector', '--app-version', '30.0.0.0', '--json',
+    ]);
+  });
+
   it('installDependencies surfaces skipped deps and symbol gaps as counts', async () => {
     const { cli } = makeCli([
       ok('{"installed":["A"],"skipped":[{"id":"B"}],"symbolsMissing":["C","D"]}'),

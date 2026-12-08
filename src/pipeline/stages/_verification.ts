@@ -534,7 +534,9 @@ export async function installSetupDependencies(
         `catalogue — skipping those (they are deployed from the worktree) and installing ` +
         `${externals.length > 0 ? externals.join(', ') : 'nothing else'} by id`,
     );
-    const ids = appGraph.find((a) => a.dir === appDir)?.dependencyIds ?? {};
+    const app = appGraph.find((a) => a.dir === appDir);
+    const ids = app?.dependencyIds ?? {};
+    const versions = app?.dependencyVersions ?? {};
     for (const name of externals) {
       const id = ids[name];
       if (!id) {
@@ -544,7 +546,27 @@ export async function installSetupDependencies(
         );
         continue;
       }
-      await args.continiaCli.installAppById(env.envId, id, callOpts);
+      // Without a version the CLI installs the highest build of the
+      // environment's own major. Banking main asked for Continia 30.0 apps on
+      // BC 29, got Connector App 29.3.0.0, and every compile then failed
+      // `symbol-fetch-failed` (PR 60627). The ordinary `deps install` reads
+      // the version from app.json itself; this path has to pass it.
+      const appVersion = versions[name];
+      if (!appVersion) {
+        await args.continiaCli.installAppById(env.envId, id, callOpts);
+        continue;
+      }
+      try {
+        await args.continiaCli.installAppById(env.envId, id, { ...callOpts, appVersion });
+      } catch (err) {
+        if (args.signal?.aborted) throw err;
+        args.logger.warn(
+          `${logPrefix}: could not install '${name}' at the ${appVersion} ${appDir}/app.json requires ` +
+            `(${err instanceof Error ? err.message : String(err)}) — installing the catalogue's default build instead; ` +
+            tail,
+        );
+        await args.continiaCli.installAppById(env.envId, id, callOpts);
+      }
     }
   };
 

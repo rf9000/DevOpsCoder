@@ -144,6 +144,16 @@ describe('discoverAlApps', () => {
     expect(found.find((a) => a.dir === 'export')?.dependencyIds).toEqual({ 'Continia Banking': 'x' });
   });
 
+  it('reads the minimum version each dependency declares', () => {
+    app('base-application', 'Continia Banking', [], {
+      dependencies: [
+        { id: 'c', name: 'Continia Connector App', version: '30.0.0.0' },
+        { id: 'n', name: 'No Version' },
+      ],
+    });
+    expect(discoverAlApps(dir)[0]?.dependencyVersions).toEqual({ 'Continia Connector App': '30.0.0.0' });
+  });
+
   it('does not descend into an app looking for nested apps', () => {
     app('base-application', 'Continia Banking');
     mkdirSync(join(dir, 'base-application', 'sub'), { recursive: true });

@@ -239,6 +239,58 @@ describe('prepareVerification', () => {
       expect(fullInstalls).toContain('App');
     });
 
+    // Banking main moved to Continia 30.0 dependencies while still on BC 29.
+    // Without a version the CLI picks the highest build of the environment's
+    // own major (Connector App 29.3.0.0), and the compile then refuses it.
+    describe('with a dependency version in app.json', () => {
+      const graph: AlApp[] = [
+        {
+          dir: 'App',
+          name: 'Continia Banking',
+          dependencies: ['Continia Banking - Permission Sets', 'Continia Connector App'],
+          dependencyIds: { 'Continia Banking - Permission Sets': 'id-perm', 'Continia Connector App': 'id-connector' },
+          dependencyVersions: { 'Continia Connector App': '30.0.0.0' },
+        },
+        { dir: 'permission-sets', name: 'Continia Banking - Permission Sets', dependencies: [] },
+      ];
+      const preview = (): ReturnType<typeof mock> =>
+        mock(async (_e: string, app: string) =>
+          app === 'App' ? ['Continia Banking - Permission Sets', 'Continia Connector App'] : [],
+        );
+      const connectorVersions = (cli: ReturnType<typeof makeCliMock>): Array<string | undefined> =>
+        cli.installAppById.mock.calls
+          .filter((c: unknown[]) => c[1] === 'id-connector')
+          .map((c: unknown[]) => (c[2] as { appVersion?: string }).appVersion);
+
+      it('installs the external at the version app.json requires', async () => {
+        const cli = makeCliMock({ previewDependencies: preview() });
+        await prepareVerification({
+          ...makeBaseArgs(),
+          continiaCli: cli as unknown as ContiniaCli,
+          discoverAlApps: () => graph,
+        });
+        expect(connectorVersions(cli)).toEqual(['30.0.0.0']);
+      });
+
+      it('falls back to an unversioned install when that version cannot be installed', async () => {
+        const warnings: string[] = [];
+        const cli = makeCliMock({
+          previewDependencies: preview(),
+          installAppById: mock(async (_e: string, _id: string, o: { appVersion?: string }) => {
+            if (o.appVersion) throw new Error('no app matching id=id-connector version=30.0.0.0');
+          }),
+        });
+        await prepareVerification({
+          ...makeBaseArgs(),
+          continiaCli: cli as unknown as ContiniaCli,
+          discoverAlApps: () => graph,
+          logger: { ...silentLogger, warn: (m: string) => warnings.push(m) },
+        });
+        expect(connectorVersions(cli)).toEqual(['30.0.0.0', undefined]);
+        expect(warnings.some((w) => w.includes('Continia Connector App') && w.includes('30.0.0.0'))).toBe(true);
+      });
+    });
+
     it('warns and skips an external whose app.json entry carries no id', async () => {
       const warnings: string[] = [];
       const cli = makeCliMock({

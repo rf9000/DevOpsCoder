@@ -191,7 +191,12 @@ export interface ContiniaCli {
    * would fetch from the catalogue. Installs nothing.
    */
   previewDependencies(envId: string, appPathRel: string, opts: ContiniaCallOpts): Promise<string[]>;
-  installAppById(envId: string, appId: string, opts: ContiniaCallOpts): Promise<void>;
+  /**
+   * `appVersion` is the minimum build to install (`--app-version`). Without it
+   * the CLI takes the highest build of the ENVIRONMENT's major, which is too
+   * old whenever the code depends on a newer Continia major than its BC version.
+   */
+  installAppById(envId: string, appId: string, opts: ContiniaCallOpts & { appVersion?: string }): Promise<void>;
   downloadSymbols(envId: string, appPathRel: string, opts: ContiniaCallOpts): Promise<void>;
   deployApp(envId: string, appPathRel: string, opts: ContiniaCallOpts): Promise<DeployAppResult[]>;
   runTests(
@@ -727,7 +732,10 @@ export function createContiniaCli(deps: ContiniaCliDeps): ContiniaCli {
 
     async installAppById(envId, appId, opts) {
       await withTransientRetry(`deps install-by-id ${appId}`, opts, () =>
-        runJson(['deps', 'install-by-id', envId, appId, '--json'], opts),
+        runJson(
+          ['deps', 'install-by-id', envId, appId, ...(opts.appVersion ? ['--app-version', opts.appVersion] : []), '--json'],
+          opts,
+        ),
       );
     },
 

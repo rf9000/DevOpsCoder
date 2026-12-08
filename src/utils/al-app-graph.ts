@@ -10,6 +10,8 @@ export interface AlApp {
   dependencies: string[];
   /** Dependency `name` → `id` (GUID) from app.json, for entries that carry both. */
   dependencyIds?: Record<string, string>;
+  /** Dependency `name` → `version` from app.json: the MINIMUM build this app compiles against. */
+  dependencyVersions?: Record<string, string>;
   /** `application` from app.json — the minimum BC application version this app needs. */
   application?: string;
   /** `platform` from app.json — the minimum BC platform version this app needs. */
@@ -54,9 +56,11 @@ export function discoverAlApps(worktreePath: string): AlApp[] {
                 .filter((n): n is string => typeof n === 'string')
             : [];
           const dependencyIds: Record<string, string> = {};
+          const dependencyVersions: Record<string, string> = {};
           if (Array.isArray(raw.dependencies)) {
-            for (const d of raw.dependencies as Array<{ name?: unknown; id?: unknown }>) {
+            for (const d of raw.dependencies as Array<{ name?: unknown; id?: unknown; version?: unknown }>) {
               if (typeof d?.name === 'string' && typeof d.id === 'string') dependencyIds[d.name] = d.id;
+              if (typeof d?.name === 'string' && typeof d.version === 'string') dependencyVersions[d.name] = d.version;
             }
           }
           apps.push({
@@ -64,6 +68,7 @@ export function discoverAlApps(worktreePath: string): AlApp[] {
             name: raw.name,
             dependencies,
             dependencyIds,
+            dependencyVersions,
             application: typeof raw.application === 'string' ? raw.application : undefined,
             platform: typeof raw.platform === 'string' ? raw.platform : undefined,
           });
