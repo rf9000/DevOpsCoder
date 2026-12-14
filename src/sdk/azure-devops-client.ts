@@ -150,7 +150,14 @@ export function createAdoClient(
   async function adoFetchWithRetry<T>(
     path: string,
     init?: RequestInit,
+    opts: { read?: boolean } = {},
   ): Promise<T> {
+    // A dropped connection (ECONNRESET, a DNS blip) throws out of fetch instead
+    // of answering. Only a read is repeated then: the request may have reached
+    // the server, and a second POST could add a second comment or PR. `read`
+    // marks a POST that changes nothing (WIQL).
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const retryNetworkError = opts.read === true || method === 'GET';
     // init?.signal is `AbortSignal | null | undefined` (RequestInit types signal
     // as `AbortSignal | null`); coerce the null case to undefined for downstream
     // helpers that expect `AbortSignal | undefined`.
@@ -158,7 +165,16 @@ export function createAdoClient(
     const attempts = retryDelaysMs.length + 1;
     let lastErr: AzureDevOpsError | null = null;
     for (let i = 0; i < attempts; i++) {
-      const response = await adoFetch(path, init);
+      let response: Response;
+      try {
+        response = await adoFetch(path, init);
+      } catch (err) {
+        const delayMs = retryDelaysMs[i];
+        const aborted = signal?.aborted || (err instanceof Error && err.name === 'AbortError');
+        if (aborted || !retryNetworkError || i >= attempts - 1 || delayMs === undefined) throw err;
+        await delayOrAbort(delayMs, signal);
+        continue;
+      }
       if (response.ok) {
         if (response.status === 204) return undefined as T;
         return (await response.json()) as T;
@@ -215,6 +231,7 @@ export function createAdoClient(
       const result = await adoFetchWithRetry<WiqlQueryResponse>(
         `/${encodeURIComponent(config.project)}/_apis/wit/wiql?api-version=7.1`,
         { method: 'POST', body: JSON.stringify({ query }), signal: opts.signal },
+        { read: true },
       );
       return result.workItems.map((w) => w.id);
     },

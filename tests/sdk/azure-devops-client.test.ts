@@ -691,5 +691,26 @@ describe('createAdoClient', () => {
       expect(wi.fields['System.Title']).toBe('ok');
       expect(calls).toHaveLength(2);
     });
+
+    function resetOnce(ok: Response): typeof globalThis.fetch {
+      let n = 0;
+      return (async (url: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(url), init });
+        if (n++ === 0) throw Object.assign(new Error('The socket connection was closed unexpectedly.'), { code: 'ECONNRESET' });
+        return ok.clone();
+      }) as unknown as typeof globalThis.fetch;
+    }
+
+    it('repeats a read whose connection was reset', async () => {
+      const client = createAdoClient(makeConfig(), resetOnce(jsonResponse(200, { workItems: [{ id: 7 }] })), [0, 0, 0]);
+      expect(await client.queryWorkItemsByTag('agent implement')).toEqual([7]);
+      expect(calls).toHaveLength(2);
+    });
+
+    it('does not repeat a write whose connection was reset', async () => {
+      const client = createAdoClient(makeConfig(), resetOnce(jsonResponse(200, {})), [0, 0, 0]);
+      await expect(client.addWorkItemComment(101, '<p>hi</p>')).rejects.toThrow('closed unexpectedly');
+      expect(calls).toHaveLength(1);
+    });
   });
 });
